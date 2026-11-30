@@ -94,7 +94,7 @@ describe('opencode adapter', () => {
     expect(js).toContain('draft.update(agent.id, (existing) => Object.assign(existing, agent.definition))')
     expect(js).toContain("mode: 'subagent',")
     expect(js).toContain('hidden: false,')
-    expect(js).toContain('request: { headers: {}, body: {} },')
+    expect(js).toContain('request: { settings: {}, headers: {}, body: {} },')
     expect(js).toContain("permissions: [{ action: '*', resource: '*', effect: 'allow' }],")
     expect(js).toContain("content.replaceAll('${CLAUDE_PLUGIN_ROOT}', pluginRoot)")
   })
@@ -384,7 +384,7 @@ describe('opencode plugin JS — V2 setup execution (skills + agents + hooks)', 
       description: 'Writes reports',
       mode: 'subagent',
       hidden: false,
-      request: { headers: {}, body: {} },
+      request: { settings: {}, headers: {}, body: {} },
       permissions: [{ action: '*', resource: '*', effect: 'allow' }],
     })
     expect(agents.get('reporter')!.system).toContain(join(dir, 'README.md'))
