@@ -1,7 +1,7 @@
 # everyharness
 
 > [!NOTE]
-> **v1.0.0.** The v1 feature set is complete: eleven harness adapters, init/import, generated install docs, and container-backed install checks. The `everyharness.yaml` schema and the generation-manifest format are stable as of 1.0. Not yet published to npm; install is clone-and-build (see [docs/BROCHURE.md](docs/BROCHURE.md), Getting started).
+> **v1.1.0.** `everyharness` is published on npm (`npx everyharness`). The `everyharness.yaml` schema and generation-manifest format remain stable across 1.x. In CI, `everyharness check` catches config, schema, release-version, and generation-freshness drift in one command (see [docs/BROCHURE.md](docs/BROCHURE.md) for background).
 
 Generate a coding-agent plugin for every harness from one config file.
 
@@ -12,23 +12,75 @@ The goal: one `everyharness.yaml` as the source of truth, with
 docs, and tests for every supported coding-agent harness (Claude Code, Codex,
 Gemini CLI, Cursor, Copilot CLI, OpenCode, Pi, Kimi Code, Hermes, Devin CLI,
 Factory Droid, Grok Build CLI, Antigravity). Generated files are committed;
-`everyharness validate` catches drift in CI.
+`everyharness check` catches drift in CI.
 
 ## Usage
 
 ```bash
-npx everyharness init       # scaffold a new plugin
-npx everyharness import     # convert an existing Claude-format plugin
-npx everyharness generate   # emit per-harness files from everyharness.yaml
-npx everyharness validate   # drift + schema checks (exit 1 = config error, 3 = drift, 2 = schema)
-npx everyharness matrix     # component-support matrix
-npx everyharness test       # container-backed offline install checks (needs docker; exit 2 = failed checks)
-npx everyharness bump 1.2.3 # set the version everywhere + regenerate (also --check / --audit; reads release:)
+npx everyharness init              # scaffold a new plugin
+npx everyharness import            # convert an existing Claude-format plugin
+npx everyharness generate          # emit per-harness files from everyharness.yaml
+npx everyharness generate --check  # verify generated files and manifest are up to date without writing (exit 3 = stale)
+npx everyharness validate          # manifest drift + schema checks (exit 1 = config error, 3 = drift, 2 = schema)
+npx everyharness check             # validate + bump --check + generate --check in one CI gate (add --format github for annotations; exit 1 = config, 3 = drift/stale, 2 = schema)
+npx everyharness matrix            # component-support matrix
+npx everyharness test              # container-backed offline install checks (needs docker; exit 2 = failed checks)
+npx everyharness bump 1.2.3        # set the version everywhere + regenerate (also --check / --audit; reads release:)
 ```
 
 `everyharness test` runs two offline tiers inside the container: first it parses every generated harness manifest and confirms referenced paths exist, then it performs a **real install** of the plugin into each harness CLI (claude, codex, gemini, opencode, grok, droid, hermes, copilot, pi) and asserts the CLI actually enumerates the plugin's skills — the check that catches a manifest that parses but is wired to the wrong place. Harnesses with no offline enumeration path (kimi, cursor, devin) are reported as `skip`. It pulls ghcr.io/prime-radiant-inc/everyharness-container on first use (large image, ~15GB, linux/amd64) — prefetch with `docker pull` if you want progress control.
 
 **Current status: generation works via 11 adapters covering 12 harnesses (Antigravity, the 13th on the goal list, is still roadmap); `init` scaffolds, `import` converts Claude-format plugins, every generation emits install docs + a support matrix, and `everyharness test` runs offline manifest checks plus real per-harness install + skill-enumeration checks for all harnesses inside the shared container image (ghcr.io/prime-radiant-inc/everyharness-container). The superpowers dogfood test regenerates all eight of superpowers' hand-maintained manifests, semantically identical (JSON key order and formatting are explicitly not compared).**
+
+## Continuous Integration
+
+Keep generated files synchronized on every PR and push with `npx everyharness@1 check`.
+
+### Without Third-Party Actions (Plain CLI)
+
+GitHub-hosted `ubuntu-latest` and `macos-latest` runners preinstall Node 24 and `npm` — no `actions/setup-node` needed. Pass `--format github` for inline PR annotations:
+
+```yaml
+# Read-only PR & merge-queue check
+name: everyharness
+on:
+  pull_request: {}
+  merge_group: {}
+permissions: { contents: read }
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: npx --yes everyharness@1.1.0 check --format github
+```
+
+```yaml
+# Auto-regeneration on branch pushes (GITHUB_TOKEN pushes do not trigger CI checks)
+name: everyharness-autocommit
+on:
+  push:
+    branches: ["**", "!main"]
+permissions: { contents: write }
+concurrency:
+  group: everyharness-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  regenerate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          set -euo pipefail
+          if ! npx --yes everyharness@1.1.0 check --format github; then
+            npx --yes everyharness@1.1.0 generate
+            npx --yes everyharness@1.1.0 check --format github
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git diff --cached --quiet || (git commit -m "chore: regenerate everyharness files" && git push --force-with-lease)
+          fi
+```
 
 ## Configuration
 

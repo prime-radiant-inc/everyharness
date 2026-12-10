@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, cpSync, writeFileSync, readFileSync } from 'node:fs'
+import { mkdtempSync, cpSync, writeFileSync, readFileSync, rmSync, mkdirSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -207,6 +207,16 @@ describe('CLI end-to-end', () => {
     expect(validateResult.stdout).toContain('validate: clean')
   })
 
+  it('reports CLI version 1.1.0 matching package.json and package-lock.json', () => {
+    const dir = tmpPluginDir()
+    expect(runCli(['--version'], dir).stdout.trim()).toBe('1.1.0')
+    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { version: string }
+    const lock = JSON.parse(readFileSync(join(REPO_ROOT, 'package-lock.json'), 'utf8')) as { version: string; packages: Record<string, { version?: string }> }
+    expect(pkg.version).toBe('1.1.0')
+    expect(lock.version).toBe('1.1.0')
+    expect(lock.packages['']?.version).toBe('1.1.0')
+  })
+
   it('generate --check exits 0 when fresh, 3 when stale, and 1 with --force', () => {
     const dir = tmpPluginDir()
     runCli(['generate'], dir)
@@ -220,5 +230,83 @@ describe('CLI end-to-end', () => {
     expect(stale.stderr).toContain('GEMINI.md')
     expect(readFileSync(join(dir, '.everyharness', 'manifest.json'), 'utf8')).toBe(beforeManifest)
     expect(runCli(['generate', '--check', '--force'], dir).status).toBe(1)
+  })
+
+  it('check exits 0 clean, 3 on stale config/release.json, 2 on schema error, and validates --format', () => {
+    const dir = tmpPluginDir()
+    runCli(['generate'], dir)
+    const defRes = runCli(['check'], dir)
+    const textRes = runCli(['check', '--format', 'text'], dir)
+    expect(defRes.status).toBe(0)
+    expect(textRes.stdout).toBe(defRes.stdout)
+    expect(runCli(['check', '--format', 'json'], dir).status).toBe(1)
+
+    const yamlPath = join(dir, 'everyharness.yaml')
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'))
+    expect(runCli(['check'], dir).status).toBe(3)
+
+    const dirBump = tmpPluginDir()
+    runCli(['generate'], dirBump)
+    writeFileSync(join(dirBump, 'release.json'), JSON.stringify({ version: '9.9.9' }) + '\n')
+    expect(runCli(['check'], dirBump).status).toBe(3)
+
+    const dirSchema = tmpPluginDir()
+    const yamlSchema = join(dirSchema, 'everyharness.yaml')
+    writeFileSync(yamlSchema, readFileSync(yamlSchema, 'utf8').replace('    manifest:\n', '    manifest:\n      name: null\n'))
+    runCli(['generate'], dirSchema)
+    const schemaCheck = runCli(['check'], dirSchema)
+    expect(schemaCheck.status).toBe(2)
+    expect(schemaCheck.stderr).toContain('schema:')
+  })
+
+  it('check --format github wraps stderr, caps annotations at 10, escapes ConfigError, and resolves --dir prefixes', () => {
+    const dir = tmpPluginDir()
+    const yamlPath = join(dir, 'everyharness.yaml')
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('    manifest:\n', '    manifest:\n      name: null\n'))
+    runCli(['generate'], dir)
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('Fixture plugin exercising every component type', 'Updated 100%'))
+    writeFileSync(join(dir, 'GEMINI.md'), 'hand tampered\n')
+    writeFileSync(join(dir, 'release.json'), JSON.stringify({ version: '9.9.9' }) + '\n')
+    writeFileSync(join(dir, 'mcp.json'), '{}')
+
+    const res = runCli(['check', '--format', 'github'], dir)
+    expect(res.status).toBe(3)
+    const stopMatch = /^::stop-commands::([0-9a-f]{32})\n([\s\S]*)\n::([0-9a-f]{32})::\n$/.exec(res.stderr)
+    expect(stopMatch?.[1]).toBe(stopMatch?.[3])
+    expect(stopMatch?.[2]).toContain('drift: GEMINI.md')
+    const annotations = res.stdout.trim().split('\n').filter((l) => l.startsWith('::error'))
+    expect(annotations.length).toBeLessThanOrEqual(10)
+    expect(annotations.some((a) => a.startsWith('::error file=GEMINI.md,'))).toBe(true)
+    expect(annotations.some((a) => a.startsWith('::error file=release.json,'))).toBe(true)
+    expect(annotations.some((a) => a.startsWith('::error file=everyharness.yaml,title=Stale generated files::'))).toBe(true)
+    expect(annotations.some((a) => a.startsWith('::error file=.claude-plugin/plugin.json,title=Schema validation error::'))).toBe(true)
+
+    // >10 missing files -> capped at 10
+    const dirMany = tmpPluginDir()
+    runCli(['generate'], dirMany)
+    const manifest = JSON.parse(readFileSync(join(dirMany, '.everyharness', 'manifest.json'), 'utf8')) as { files: Record<string, unknown> }
+    for (const rel of Object.keys(manifest.files).slice(0, 14)) rmSync(join(dirMany, rel))
+    expect(runCli(['check', '--format', 'github'], dirMany).stdout.trim().split('\n').filter((l) => l.startsWith('::error'))).toHaveLength(10)
+
+    // ConfigError percent-escaping
+    const dirErr = tmpPluginDir()
+    writeFileSync(join(dirErr, 'everyharness.yaml'), 'name: test\nversion: "1.0.0"\ndescription: test\nharnesses:\n  "bad\\n::error::forged\\n100%": {}\n')
+    const resErr = runCli(['check', '--format', 'github'], dirErr)
+    expect(resErr.status).toBe(1)
+    expect(resErr.stdout).toMatch(/^::error title=Configuration error::.*%0A::error::forged%0A.*100%25/)
+
+    // Subdirectory --dir prefixes file= relative to cwd; outside cwd falls back to plugin-relative
+    const repo = mkdtempSync(join(tmpdir(), 'eh-cli-monorepo-'))
+    const pluginDir = join(repo, 'packages', 'my-plugin')
+    mkdirSync(join(repo, 'packages'), { recursive: true })
+    cpSync(join(REPO_ROOT, 'fixtures', 'kitchen-sink'), pluginDir, { recursive: true })
+    runCli(['generate'], pluginDir)
+    writeFileSync(join(pluginDir, 'GEMINI.md'), 'hand tampered\n')
+    expect(runCli(['check', '--dir', realpathSync(pluginDir), '--format', 'github'], repo).stdout).toContain(
+      '::error file=packages/my-plugin/GEMINI.md,title=Generated file drifted::',
+    )
+    expect(runCli(['check', '--dir', pluginDir, '--format', 'github'], mkdtempSync(join(tmpdir(), 'eh-cli-other-'))).stdout).toContain(
+      '::error file=GEMINI.md,title=Generated file drifted::',
+    )
   })
 })

@@ -1,8 +1,12 @@
 #!/usr/bin/env node
+import { randomBytes } from 'node:crypto'
+import { realpathSync } from 'node:fs'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { Command } from 'commander'
 import { generate, checkGenerate, TOOL_VERSION, type CheckGenerateResult } from './generate.js'
 import { validate } from './validate.js'
-import { MANIFEST_PATH } from './manifest.js'
+import { runCheck, type FullCheckResult } from './check.js'
+import { MANIFEST_PATH, type DriftReport } from './manifest.js'
 import { renderMatrix } from './matrix.js'
 import { init } from './init.js'
 import { importPlugin } from './import.js'
@@ -61,6 +65,55 @@ function printBump(result: BumpResult): void {
   printAudit(result.audit)
 }
 
+const MAX_GITHUB_ANNOTATIONS = 10
+const SCHEMA_FILE_PREFIX_RE = /^(\.claude-plugin\/plugin\.json|plugin\.json|mcp\.json)(?:\/[^:]*)?:\s*/
+const escapeData = (s: string) => s.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A')
+const escapeProp = (s: string) => escapeData(s).replace(/:/g, '%3A').replace(/,/g, '%2C')
+
+function formatErrorAnnotation(opts: { file?: string; title?: string; message: string }): string {
+  const props = [
+    ...(opts.file ? [`file=${escapeProp(opts.file)}`] : []),
+    ...(opts.title ? [`title=${escapeProp(opts.title)}`] : []),
+  ]
+  return `${props.length ? `::error ${props.join(',')}` : '::error'}::${escapeData(opts.message)}`
+}
+
+function writeStoppedStderr(lines: string[]): void {
+  if (lines.length === 0) return
+  const body = lines.join('\n')
+  let token = ''
+  while (!token || body.includes(token)) token = randomBytes(16).toString('hex')
+  process.stderr.write(`::stop-commands::${token}\n${body}\n::${token}::\n`)
+}
+
+function tryRealpath(p: string): string {
+  try { return realpathSync(p) } catch { return resolve(p) }
+}
+
+function resolveGithubDirPrefix(dir: string): string {
+  const rel = relative(tryRealpath(process.cwd()), tryRealpath(dir)).split(sep).join('/')
+  return !rel || rel === '.' || rel === '..' || rel.startsWith('../') || isAbsolute(rel) ? '' : rel
+}
+
+const prefixedFile = (dirPrefix: string, relPath: string) => (dirPrefix ? `${dirPrefix}/${relPath}` : relPath)
+
+interface CheckDiagnostic {
+  file: string
+  title: string
+  line: string
+}
+
+function buildDriftDiagnostics(drift: DriftReport): CheckDiagnostic[] {
+  return [
+    ...drift.modified.map((p) => ({ file: p, title: 'Generated file drifted', line: `drift: ${p} was modified after generation (regenerate, or move the change into harnesses.<name>.manifest)` })),
+    ...drift.missing.map((p) => ({ file: p, title: 'Generated file missing', line: `drift: ${p} is recorded in the manifest but missing from disk (run \`everyharness generate\` to restore it)` })),
+  ]
+}
+
+function printDriftErrors(drift: DriftReport): void {
+  for (const d of buildDriftDiagnostics(drift)) console.error(d.line)
+}
+
 function generateStaleLines(result: CheckGenerateResult): string[] {
   const lines: string[] = []
   if (result.missingManifest) lines.push(`stale: missing generation manifest (${MANIFEST_PATH}) (run \`everyharness generate\`)`)
@@ -70,6 +123,19 @@ function generateStaleLines(result: CheckGenerateResult): string[] {
   for (const p of result.pruned) lines.push(`stale: ${p} would be pruned (run \`everyharness generate\`)`)
   if (result.readmeOutdated) lines.push('stale: README.md install section is out of date (run `everyharness generate`)')
   return lines
+}
+
+function buildVersionDiagnostics(bump: CheckResult): CheckDiagnostic[] {
+  if (!bump.drift) return []
+  return bump.files.flatMap((file) => {
+    if (file.version === undefined) {
+      return [{ file: file.path, title: 'Version mismatch', line: `version: ${file.path} (${file.field}) is missing (expected ${bump.configVersion})` }]
+    }
+    if (file.version !== bump.configVersion) {
+      return [{ file: file.path, title: 'Version mismatch', line: `version: ${file.path} (${file.field}) is ${file.version}, expected ${bump.configVersion} (run \`everyharness bump ${bump.configVersion}\`)` }]
+    }
+    return []
+  })
 }
 
 const program = new Command()
@@ -142,16 +208,70 @@ program
   .option('--dir <path>', 'plugin root directory', '.')
   .action((opts: { dir: string }) => {
     const result = validate(opts.dir)
-    for (const path of result.drift.modified) {
-      console.error(`drift: ${path} was modified after generation (regenerate, or move the change into harnesses.<name>.manifest)`)
-    }
-    for (const path of result.drift.missing) {
-      console.error(`drift: ${path} is recorded in the manifest but missing from disk (run \`everyharness generate\` to restore it)`)
-    }
+    printDriftErrors(result.drift)
     for (const err of result.schemaErrors) console.error(`schema: ${err}`)
     if (!result.drift.clean) process.exit(3)
     if (result.schemaErrors.length > 0) process.exit(2)
     console.log('validate: clean')
+  })
+
+program
+  .command('check')
+  .description('Run validate, version check, and in-memory generate --check')
+  .option('--dir <path>', 'plugin root directory', '.')
+  .option('--format <format>', 'output format: text | github', 'text')
+  .action((opts: { dir: string; format: string }) => {
+    if (opts.format !== 'text' && opts.format !== 'github') {
+      throw new ConfigError(`check: invalid --format "${opts.format}": expected "text" or "github"`)
+    }
+    const isGithub = opts.format === 'github'
+    let result: FullCheckResult
+    try {
+      result = runCheck(opts.dir)
+    } catch (error) {
+      if (isGithub && error instanceof ConfigError) {
+        writeStoppedStderr([`error: ${error.message}`])
+        process.stdout.write(`${formatErrorAnnotation({ title: 'Configuration error', message: error.message })}\n`)
+        process.exit(1)
+      }
+      throw error
+    }
+
+    const warnings = result.generate.warnings.map((w) => `warning: ${w}`)
+    const driftDiags = buildDriftDiagnostics(result.validate.drift)
+    const verDiags = buildVersionDiagnostics(result.bump)
+    const staleLines = result.generate.fresh ? [] : generateStaleLines(result.generate)
+    const schemaLines = result.validate.schemaErrors.map((err) => `schema: ${err}`)
+
+    if (!isGithub) {
+      for (const line of warnings) console.warn(line)
+      if (result.exitCode === 0) { console.log('check: clean'); return }
+      for (const line of [...driftDiags.map((d) => d.line), ...verDiags.map((d) => d.line), ...staleLines, ...schemaLines]) console.error(line)
+      process.exit(result.exitCode)
+    }
+
+    if (result.exitCode === 0) { writeStoppedStderr(warnings); console.log('check: clean'); return }
+    writeStoppedStderr([...warnings, ...driftDiags.map((d) => d.line), ...verDiags.map((d) => d.line), ...staleLines, ...schemaLines])
+
+    const dirPrefix = resolveGithubDirPrefix(opts.dir)
+    const annotations: Array<{ file?: string; title?: string; message: string }> = [
+      ...driftDiags.map((d) => ({ file: prefixedFile(dirPrefix, d.file), title: d.title, message: d.line })),
+      ...verDiags.map((d) => ({ file: prefixedFile(dirPrefix, d.file), title: d.title, message: d.line })),
+    ]
+    if (!result.generate.fresh) {
+      const dirFlag = dirPrefix ? ` --dir ${dirPrefix}` : ''
+      annotations.push({
+        file: prefixedFile(dirPrefix, 'everyharness.yaml'),
+        title: 'Stale generated files',
+        message: `${staleLines.length} stale generated item${staleLines.length === 1 ? '' : 's'} out of date. Run \`npx everyharness@${TOOL_VERSION} generate${dirFlag}\` to update.`,
+      })
+    }
+    for (const err of result.validate.schemaErrors) {
+      const match = SCHEMA_FILE_PREFIX_RE.exec(err)
+      annotations.push({ file: match ? prefixedFile(dirPrefix, match[1]) : undefined, title: 'Schema validation error', message: `schema: ${err}` })
+    }
+    for (const ann of annotations.slice(0, MAX_GITHUB_ANNOTATIONS)) process.stdout.write(`${formatErrorAnnotation(ann)}\n`)
+    process.exit(result.exitCode)
   })
 
 program
