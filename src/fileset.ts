@@ -57,6 +57,9 @@ export function assertContainedPath(root: string, relPath: string): string {
   if (!relPath || isAbsolute(relPath)) {
     throw new ConfigError(`generated file path must be a non-empty relative path inside plugin root: ${relPath}`)
   }
+  if (/[\x00-\x1f\x7f]/.test(relPath)) {
+    throw new ConfigError(`generated file path contains invalid control characters: ${JSON.stringify(relPath)}`)
+  }
   const rootAbs = resolve(root)
   const rootPrefix = rootAbs.endsWith(sep) ? rootAbs : rootAbs + sep
   const abs = resolve(rootAbs, relPath)
@@ -84,7 +87,7 @@ export function writeFileSet(root: string, files: FileSet): void {
   for (const { file, abs } of resolved) {
     mkdirSync(dirname(abs), { recursive: true })
     writeFileSync(abs, file.content)
-    if (file.executable) chmodSync(abs, 0o755)
+    chmodSync(abs, file.executable ? 0o755 : 0o644)
   }
 }
 

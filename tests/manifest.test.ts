@@ -59,10 +59,22 @@ describe('writeFileSet', () => {
     expect(() => checkDrift(dir)).toThrow(ConfigError)
   })
 
-  it('assertContainedPath rejects empty paths, dangling symlinks, and symlinked target files inside root', () => {
+  it('writeFileSet clears an accidental executable bit on non-executable generated files', () => {
+    const dir = tmp()
+    writeFileSet(dir, [{ path: 'docs/guide.md', content: '# guide\n', executable: true }])
+    expect(statSync(join(dir, 'docs/guide.md')).mode & 0o111).not.toBe(0)
+
+    writeFileSet(dir, [{ path: 'docs/guide.md', content: '# guide\n' }])
+    expect(statSync(join(dir, 'docs/guide.md')).mode & 0o111).toBe(0)
+  })
+
+  it('assertContainedPath rejects empty paths, control chars, dangling symlinks, and symlinked target files inside root', () => {
     const dir = tmp()
     expect(() => assertContainedPath(dir, '')).toThrow(ConfigError)
     expect(() => assertContainedPath(dir, '.')).toThrow(ConfigError)
+    for (const bad of ['gen/bad\0.txt', 'gen/bad\nline.txt', 'gen/bad\r.txt', 'gen/bad\t.txt', 'gen/bad\x7f.txt']) {
+      expect(() => assertContainedPath(dir, bad)).toThrow(ConfigError)
+    }
 
     writeFileSet(dir, [{ path: 'gen/real.txt', content: 'real' }])
     symlinkSync(join(dir, 'gen/real.txt'), join(dir, 'gen/internal-link.txt'))
@@ -247,6 +259,8 @@ describe('manifest + drift', () => {
       '.everyharness/manifest.json', 'commands/hello.md', 'commands/nested/hello.toml',
       'skills/a/SKILL.md', '.git/config', '.claude-plugin/../src/index.ts',
       '.claude-plugin\\plugin.json', '.claude-plugin/',
+      '.claude-plugin/plugin\0.json', '.claude-plugin/plugin\n.json',
+      'commands/hello\r.toml', 'commands/hello\t.toml', 'docs/install/a\x7f.md',
     ]) expect(isAllowedOutputPath(bad)).toBe(false)
   })
 })

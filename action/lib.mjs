@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import {
   appendFileSync,
   cpSync,
@@ -26,7 +27,7 @@ const GIT_MAX_BUFFER = 16 * 1024 * 1024
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/
 const NUMERIC_ID_RE = /^\d+$/
-const EXPLICIT_VERSION_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/
+const EXPLICIT_VERSION_RE = /^[a-zA-Z0-9^~][a-zA-Z0-9._^~-]*$/
 const SOURCE_COPY_ITEMS = ['package.json', 'package-lock.json', 'tsconfig.json', 'src', 'schemas', 'checks']
 const TRUNCATION_NOTE = '\n\n_Summary truncated to stay under 1 MiB._\n'
 
@@ -190,48 +191,18 @@ function formatCommandFailure(label, res) {
   return detail ? `${label}: ${detail}` : `${label} (exit ${res.status ?? 'unknown'})`
 }
 
-function extractNpmJsonError(stdout, stderr) {
-  for (const raw of [stdout, stderr]) {
-    if (!raw) continue
-    const trimmed = raw.trim()
-    try {
-      const parsed = JSON.parse(trimmed)
-      if (parsed && typeof parsed === 'object' && parsed.error) return parsed.error
-    } catch {
-      // npm often prints human-readable lines before/after the JSON error block
-    }
-    const start = trimmed.indexOf('{')
-    const end = trimmed.lastIndexOf('}')
-    if (start !== -1 && end > start) {
-      try {
-        const parsed = JSON.parse(trimmed.slice(start, end + 1))
-        if (parsed && typeof parsed === 'object' && parsed.error) return parsed.error
-      } catch {
-        // Ignore non-JSON braces
-      }
-    }
-  }
-  return null
+function combineCliOutput(res) {
+  return [res.stderr, res.stdout].filter(Boolean).join('\n').trim()
 }
 
-function matchesTopLevelEveryharness(text, targetVersion) {
-  if (!text) return false
-  if (text.includes(`everyharness@${targetVersion}`)) return true
-  if (/\/@[^/\s]+\/everyharness(?:\/|$|\s|['"-])/.test(text)) return false
-  return /\/everyharness(?:\/-|(?=\s|['"]|$))/.test(text)
-}
-
-function isTopLevelEveryharnessNotFound(res, targetVersion) {
-  const errObj = extractNpmJsonError(res.stdout, res.stderr)
-  if (errObj) {
-    const code = errObj.code
-    if (code !== 'E404' && code !== 'ETARGET') return false
-    const primary = String(errObj.summary ?? '') || String(errObj.detail ?? '')
-    return matchesTopLevelEveryharness(primary, targetVersion)
-  }
-  const combined = `${res.stderr ?? ''}\n${res.stdout ?? ''}`
-  if (!/\bcode\s+(E404|ETARGET)\b/.test(combined)) return false
-  return matchesTopLevelEveryharness(combined, targetVersion)
+function writeStoppedRaw(stream, chunk, guardText = chunk) {
+  if (!chunk) return
+  let token
+  do {
+    token = randomBytes(16).toString('hex')
+  } while (guardText.includes(token))
+  const body = chunk.endsWith('\n') ? chunk : `${chunk}\n`
+  stream.write(`::stop-commands::${token}\n${body}::${token}::\n`)
 }
 
 function assertNpmAvailable(env) {
@@ -300,9 +271,15 @@ export function resolveCli(opts) {
       cpSync(srcPath, join(workTempDir, item), { recursive: true })
     }
 
+    const buildEnv = {
+      ...env,
+      NODE_ENV: 'development',
+      npm_config_omit: '',
+      npm_config_production: 'false',
+    }
     const ciRes = spawnSync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], {
       cwd: workTempDir,
-      env,
+      env: buildEnv,
       encoding: 'utf8',
     })
     if (ciRes.error || ciRes.status !== 0) {
@@ -425,19 +402,15 @@ export function resolveCli(opts) {
       resolved = installRes
     } else if (versionInput === '') {
       const installRes = installFromNpm(actionPkgVersion)
-      if (installRes.ok) {
-        resolved = installRes
-      } else if (isTopLevelEveryharnessNotFound(installRes.res, actionPkgVersion)) {
-        notices.push(
-          `everyharness@${actionPkgVersion} is not published on npm yet; falling back to version: source build.`,
-        )
-        resolved = buildFromSource()
-      } else {
+      if (!installRes.ok) {
         throw new Error(formatCommandFailure(`Failed to install everyharness@${actionPkgVersion}`, installRes.res))
       }
+      resolved = installRes
     } else {
       if (!EXPLICIT_VERSION_RE.test(versionInput) || versionInput.includes('..')) {
-        throw new Error(`Invalid version input "${versionInput}": must match /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/`)
+        throw new Error(
+          `Invalid version input "${versionInput}": must match /^[a-zA-Z0-9^~][a-zA-Z0-9._^~-]*$/ without ".."`,
+        )
       }
       const explicitSemver = parseSemver(versionInput)
       if (explicitSemver && compareSemver(explicitSemver, MIN_CLI_VERSION) < 0) {
@@ -504,32 +477,6 @@ function parseCheckDiagnosticLine(line, workdirRel) {
     }
   }
 
-  if (line.startsWith('stale: ')) {
-    const rest = line.slice('stale: '.length)
-    const missingMan = /^missing generation manifest \(([^)]+)\)/.exec(rest)
-    if (missingMan) {
-      return {
-        file: repoRelativePath(workdirRel, missingMan[1]),
-        title: 'Missing generation manifest',
-        message: line,
-      }
-    }
-    const patterns = [
-      { re: /^(.+?) entries do not match expected generation/, title: 'Stale generation manifest' },
-      { re: /^(.+?) needs to be generated/, title: 'Missing generated file' },
-      { re: /^(README\.md) install section is out of date/, title: 'Outdated README install section' },
-      { re: /^(.+?) is out of date/, title: 'Outdated generated file' },
-      { re: /^(.+?) would be pruned/, title: 'Stale generated file' },
-    ]
-    for (const p of patterns) {
-      const m = p.re.exec(rest)
-      if (m) {
-        return { file: repoRelativePath(workdirRel, m[1]), title: p.title, message: line }
-      }
-    }
-    return { title: 'Stale generated output', message: line }
-  }
-
   if (line.startsWith('schema: ')) {
     const rest = line.slice('schema: '.length)
     const schemaMatch = /^(\.claude-plugin\/plugin\.json|plugin\.json|mcp\.json)(?:\/[^:]*)?:\s*/.exec(rest)
@@ -548,9 +495,11 @@ function runCliSubcommand(cliPath, args, cwd, env, stdout, stderr) {
     cwd,
     env,
     encoding: 'utf8',
+    maxBuffer: GIT_MAX_BUFFER,
   })
-  if (res.stdout) stdout.write(res.stdout)
-  if (res.stderr) stderr.write(res.stderr)
+  const guardText = `${res.stdout ?? ''}\n${res.stderr ?? ''}`
+  writeStoppedRaw(stdout, res.stdout, guardText)
+  writeStoppedRaw(stderr, res.stderr, guardText)
   return res
 }
 
@@ -594,7 +543,10 @@ function reportCliFailure({
   outputs['commit-sha'] = ''
 
   const lines = rawDiag ? rawDiag.split(/\r?\n/).filter((l) => l.length > 0) : []
+  const warningLines = lines.filter((l) => l.startsWith('warning: '))
   const errorLines = lines.filter((l) => !l.startsWith('warning: '))
+  const staleLines = errorLines.filter((l) => l.startsWith('stale: '))
+  const nonStaleLines = errorLines.filter((l) => !l.startsWith('stale: '))
 
   const regenCmd = formatRemediationCmd(cliVersion, 'generate', workdirRel)
   const bumpCmd = formatRemediationCmd(cliVersion, 'bump <version>', workdirRel)
@@ -614,16 +566,15 @@ function reportCliFailure({
       })
     }
   } else {
-    const parsedDiagnostics = errorLines
+    const parsedDiagnostics = nonStaleLines
       .map((line) => parseCheckDiagnosticLine(line, workdirRel))
       .filter(Boolean)
-    const hasStale = errorLines.some((l) => l.startsWith('stale: '))
 
-    if (!primaryAnnotation && hasStale) {
+    if (!primaryAnnotation && staleLines.length > 0) {
       emitError({
         file: repoRelativePath(workdirRel, 'everyharness.yaml'),
-        title: 'Generated files are out of date',
-        message: `Generated files are out of sync. Run \`${regenCmd}\` and commit the updated files.`,
+        title: 'Stale generated files',
+        message: `${staleLines.length} stale generated item${staleLines.length === 1 ? '' : 's'} out of date. Run \`${regenCmd}\` and commit the updated files.`,
       })
     }
 
@@ -631,7 +582,7 @@ function reportCliFailure({
       emitError(diag)
     }
 
-    if (!primaryAnnotation && !hasStale && parsedDiagnostics.length === 0) {
+    if (!primaryAnnotation && staleLines.length === 0 && parsedDiagnostics.length === 0) {
       emitError({
         file: repoRelativePath(workdirRel, 'everyharness.yaml'),
         title: `everyharness ${modeLabel} failed`,
@@ -656,8 +607,19 @@ function reportCliFailure({
     }
     summaryExtra.push(`- **Remediation:** ${resolvedRemediation}`)
   }
-  if (lines.length > 0) {
-    summaryExtra.push('', '#### Diagnostics', '', ...lines.map((l) => `- \`${l.replace(/`/g, "'")}\``))
+  if (errorLines.length > 0) {
+    summaryExtra.push('', '#### Diagnostics', '', ...errorLines.map((l) => `- \`${l.replace(/`/g, "'")}\``))
+  }
+  if (warningLines.length > 0) {
+    summaryExtra.push(
+      '',
+      '<details>',
+      `<summary>Warnings (${warningLines.length})</summary>`,
+      '',
+      ...warningLines.map((l) => `- \`${l.replace(/`/g, "'")}\``),
+      '',
+      '</details>',
+    )
   }
   writeSummaryBlock(
     summaryPath,
@@ -720,7 +682,7 @@ export async function runCheckMode({
     cliVersion,
     workdir,
     workdirRel,
-    rawDiag: (res.stderr || res.stdout || '').trim(),
+    rawDiag: combineCliOutput(res),
     outputs,
     emitError,
     summaryPath,
@@ -758,7 +720,7 @@ function isSafePluginRelPath(realWorkdir, relPath) {
     !relPath ||
     relPath.startsWith('/') ||
     relPath.includes('\\') ||
-    relPath.includes('\0')
+    /[\x00-\x1f\x7f]/.test(relPath)
   ) {
     return false
   }
@@ -874,7 +836,7 @@ function resolveCommitGitContext({ workdir, workdirRel, eventName, env, outputs,
   }
   const branch = branchRes.stdout.trim()
 
-  if (eventName === 'push') {
+  if (eventName === 'push' || eventName === 'workflow_dispatch') {
     const expectedRef = `refs/heads/${branch}`
     const actualRef = env.GITHUB_REF ?? ''
     if (actualRef !== expectedRef) {
@@ -939,7 +901,7 @@ function resolveCommitGitContext({ workdir, workdirRel, eventName, env, outputs,
 
   const statusPathspec = workdirRelToGit || '.'
   const statusRes = runGit(
-    ['status', '--porcelain', '--untracked-files=all', '-z', '--', statusPathspec],
+    ['--literal-pathspecs', 'status', '--porcelain', '--untracked-files=all', '-z', '--', statusPathspec],
     gitRoot,
     env,
   )
@@ -1017,7 +979,7 @@ function runCommitPreGenerateGuard({
   const valRes = runCliSubcommand(cliPath, ['validate', '--dir', workdir], workdir, env, stdout, stderr)
   if (valRes.error || valRes.status === null || valRes.status === 1) {
     const rawDiag =
-      (valRes.stderr || valRes.stdout || '').trim() || formatCommandFailure('everyharness validate failed', valRes)
+      combineCliOutput(valRes) || formatCommandFailure('everyharness validate failed', valRes)
     return {
       done: true,
       result: reportCliFailure({
@@ -1036,6 +998,7 @@ function runCommitPreGenerateGuard({
 
   if (valRes.status === 3) {
     if (drift === 'fail') {
+      const regenCmd = formatRemediationCmd(cliVersion, 'generate', workdirRel)
       return {
         done: true,
         result: reportCliFailure({
@@ -1044,14 +1007,14 @@ function runCommitPreGenerateGuard({
           cliVersion,
           workdir,
           workdirRel,
-          rawDiag: (valRes.stderr || valRes.stdout || '').trim(),
+          rawDiag: combineCliOutput(valRes),
           outputs,
           emitError,
           summaryPath,
           primaryAnnotation: {
             file: repoRelativePath(workdirRel, 'everyharness.yaml'),
             title: 'Generated file drift detected',
-            message: `Generated files were modified or deleted after last generation. Re-run with \`drift: overwrite\` for conflict recovery (or run \`npx everyharness@${cliVersion} generate\` locally).`,
+            message: `Generated files were modified or deleted after last generation. Re-run with \`drift: overwrite\` for conflict recovery (or run \`${regenCmd}\` locally).`,
           },
           extraSummaryLines: ['- **Recovery:** Set `drift: overwrite` to regenerate over drifted manifest-tracked files.'],
         }),
@@ -1069,7 +1032,7 @@ function runCommitPreGenerateGuard({
 
   if (valRes.status !== 0) {
     const rawDiag =
-      (valRes.stderr || valRes.stdout || '').trim() || formatCommandFailure('everyharness validate failed', valRes)
+      combineCliOutput(valRes) || formatCommandFailure('everyharness validate failed', valRes)
     return {
       done: true,
       result: reportCliFailure({
@@ -1089,7 +1052,7 @@ function runCommitPreGenerateGuard({
   const genCheckRes = runCliSubcommand(cliPath, ['generate', '--check', '--dir', workdir], workdir, env, stdout, stderr)
   if (genCheckRes.error || genCheckRes.status === null || genCheckRes.status === 1) {
     const rawDiag =
-      (genCheckRes.stderr || genCheckRes.stdout || '').trim() ||
+      combineCliOutput(genCheckRes) ||
       formatCommandFailure('everyharness generate --check failed', genCheckRes)
     return {
       done: true,
@@ -1133,7 +1096,7 @@ function runCommitPreGenerateGuard({
           cliVersion,
           workdir,
           workdirRel,
-          rawDiag: (bumpCheckRes.stderr || bumpCheckRes.stdout || '').trim(),
+          rawDiag: combineCliOutput(bumpCheckRes),
           outputs,
           emitError,
           summaryPath,
@@ -1147,7 +1110,7 @@ function runCommitPreGenerateGuard({
       }
     }
     const rawDiag =
-      (bumpCheckRes.stderr || bumpCheckRes.stdout || '').trim() ||
+      combineCliOutput(bumpCheckRes) ||
       formatCommandFailure('everyharness bump --check failed', bumpCheckRes)
     return {
       done: true,
@@ -1246,6 +1209,17 @@ export async function runCommitMode({
     }
   }
 
+  if (eventName !== 'push' && eventName !== 'pull_request' && eventName !== 'workflow_dispatch') {
+    return failCommitStep(
+      summaryPath,
+      outputs,
+      workdirRel,
+      emitError,
+      'Unsupported event context',
+      `mode: commit only allows 'push', same-repo 'pull_request', or 'workflow_dispatch' events (got ${JSON.stringify(eventName || '(empty)')}); use mode: check on other events.`,
+    )
+  }
+
   const gitCtx = resolveCommitGitContext({
     workdir,
     workdirRel,
@@ -1303,7 +1277,7 @@ export async function runCommitMode({
   const genRes = runCliSubcommand(cliPath, ['generate', '--dir', workdir], workdir, env, stdout, stderr)
   if (genRes.error || genRes.status !== 0) {
     const rawDiag =
-      (genRes.stderr || genRes.stdout || '').trim() || formatCommandFailure('everyharness generate failed', genRes)
+      combineCliOutput(genRes) || formatCommandFailure('everyharness generate failed', genRes)
     return reportCliFailure({
       exitCode: 1,
       modeLabel: 'commit',
@@ -1321,7 +1295,7 @@ export async function runCommitMode({
   if (postCheckRes.error || postCheckRes.status !== 0) {
     const code = postCheckRes.status === 2 || postCheckRes.status === 3 ? postCheckRes.status : 1
     const rawDiag =
-      (postCheckRes.stderr || postCheckRes.stdout || '').trim() ||
+      combineCliOutput(postCheckRes) ||
       formatCommandFailure('everyharness check failed after generate', postCheckRes)
     return reportCliFailure({
       exitCode: code,
@@ -1378,7 +1352,7 @@ export async function runCommitMode({
   if (readmeChanged) allowedSet.add(toGitPath('README.md'))
   const allowedCommitPaths = [...allowedSet].sort()
 
-  gitOrThrow(['add', '-A', '--', ...allowedCommitPaths], gitRoot, env, 'git add failed')
+  gitOrThrow(['--literal-pathspecs', 'add', '-A', '--', ...allowedCommitPaths], gitRoot, env, 'git add failed')
 
   const stagedCheck = runGit(['diff', '--cached', '--quiet'], gitRoot, env)
   if (stagedCheck.error || (stagedCheck.status !== 0 && stagedCheck.status !== 1)) {
@@ -1468,8 +1442,9 @@ export async function runCommitMode({
     gitRoot,
     env,
   )
-  if (pushRes.stdout) stdout.write(pushRes.stdout)
-  if (pushRes.stderr) stderr.write(pushRes.stderr)
+  const pushGuard = `${pushRes.stdout ?? ''}\n${pushRes.stderr ?? ''}`
+  writeStoppedRaw(stdout, pushRes.stdout, pushGuard)
+  writeStoppedRaw(stderr, pushRes.stderr, pushGuard)
   if (pushRes.error || pushRes.status !== 0) {
     const detail = formatCommandFailure('git push --force-with-lease failed', pushRes)
     const msg = `${detail}. This can happen due to concurrent branch updates on the remote, branch protection rules, or missing actions/checkout write credentials/permissions (e.g. contents: write or PAT/App token).`
@@ -1542,6 +1517,8 @@ export async function runAction(opts = {}) {
   }
 
   let tempDirToClean
+  let summaryMode = 'check'
+  let summaryWorkdirRel = ''
   try {
     if (platform === 'win32') {
       emitError({
@@ -1560,15 +1537,17 @@ export async function runAction(opts = {}) {
       })
       return { exitCode: 1, outputs }
     }
+    summaryMode = mode
 
-    const drift = (env.INPUT_DRIFT ?? '').trim() || 'fail'
-    if (drift !== 'fail' && drift !== 'overwrite') {
+    const rawDrift = (env.INPUT_DRIFT ?? '').trim()
+    if (rawDrift !== '' && rawDrift !== 'fail' && rawDrift !== 'overwrite') {
       emitError({
         title: 'Invalid input',
-        message: `Invalid drift "${drift}": expected 'fail' or 'overwrite'.`,
+        message: `Invalid drift "${rawDrift}": expected '', 'fail', or 'overwrite'.`,
       })
       return { exitCode: 1, outputs }
     }
+    const drift = rawDrift || (mode === 'commit' ? 'overwrite' : 'fail')
 
     if (mode === 'check' && drift === 'overwrite') {
       emitError({
@@ -1625,6 +1604,7 @@ export async function runAction(opts = {}) {
       return { exitCode: 1, outputs }
     }
     const workdirRel = realWorkdir === realWorkspace ? '' : relative(realWorkspace, realWorkdir).split(sep).join('/')
+    summaryWorkdirRel = workdirRel
 
     const resolved = resolveCli({
       versionInput,
@@ -1678,6 +1658,15 @@ export async function runAction(opts = {}) {
     const message = err instanceof Error ? err.message : String(err)
     emitError({ title: 'everyharness Action failed', message })
     stderr.write(`${message}\n`)
+    writeSummaryBlock(
+      env.GITHUB_STEP_SUMMARY,
+      `### everyharness ${summaryMode}`,
+      'Failed',
+      summaryMode,
+      outputs['resolved-version'],
+      summaryWorkdirRel,
+      ['', '```', message, '```'],
+    )
     return { exitCode: 1, outputs }
   } finally {
     if (tempDirToClean) {

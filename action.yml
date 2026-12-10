@@ -9,13 +9,13 @@ inputs:
     required: false
     default: check
   version:
-    description: "CLI version to run: '' (Action package version), 'manifest', 'source', or npm semver/dist-tag (>= 1.1.0)"
+    description: "CLI version to run: '' (Action package version), 'manifest', 'source', or npm semver/range/dist-tag (>= 1.1.0)"
     required: false
     default: ''
   drift:
-    description: "Pre-generate drift behavior in mode=commit: 'fail' or 'overwrite'"
+    description: "Pre-generate drift policy in mode: commit: 'overwrite' (default in commit mode; regenerates over drifted manifest-tracked files without passing --force over unowned files) or 'fail' (abort exit 3 on drifted generated files). Must be omitted or 'fail' in mode: check."
     required: false
-    default: fail
+    default: ''
   working-directory:
     description: "Plugin root directory relative to the repository workspace"
     required: false

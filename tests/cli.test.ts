@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, cpSync, writeFileSync, readFileSync } from 'node:fs'
+import { mkdtempSync, cpSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -285,5 +285,108 @@ describe('CLI end-to-end', () => {
     const schemaCheck = runCli(['check'], dirSchema)
     expect(schemaCheck.status).toBe(2)
     expect(schemaCheck.stderr).toContain('schema:')
+  })
+
+  it('check validates --format option and preserves default text behavior', () => {
+    const dir = tmpPluginDir()
+    runCli(['generate'], dir)
+
+    const defaultCheck = runCli(['check'], dir)
+    const textCheck = runCli(['check', '--format', 'text'], dir)
+    expect(textCheck.status).toBe(0)
+    expect(textCheck.stdout).toBe(defaultCheck.stdout)
+    expect(textCheck.stderr).toBe(defaultCheck.stderr)
+    expect(textCheck.stderr).not.toContain('::stop-commands::')
+
+    const cleanGithub = runCli(['check', '--format', 'github'], dir)
+    expect(cleanGithub.status).toBe(0)
+    expect(cleanGithub.stdout).toBe('check: clean\n')
+    const stopMatch = /^::stop-commands::([0-9a-f]{32})\n([\s\S]*)\n::([0-9a-f]{32})::\n$/.exec(cleanGithub.stderr)
+    expect(stopMatch).not.toBeNull()
+    expect(stopMatch![1]).toBe(stopMatch![3])
+    expect(stopMatch![2]).toContain('warning:')
+
+    const badFormat = runCli(['check', '--format', 'json'], dir)
+    expect(badFormat.status).toBe(1)
+    expect(badFormat.stderr).toContain('error:')
+  })
+
+  it('check --format github wraps stderr in ::stop-commands:: and emits <=10 percent-escaped annotations with collapsed stale summary', () => {
+    const dir = tmpPluginDir()
+    const yamlPath = join(dir, 'everyharness.yaml')
+    // Inject schema error on claude-code plugin.json so we can verify schema errors aren't crowded out by 13+ stale files
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('    manifest:\n', '    manifest:\n      name: null\n'))
+    runCli(['generate'], dir)
+
+    // Edit description -> 13+ stale files, drift GEMINI.md, mismatch release.json, plus stray mcp.json warning
+    writeFileSync(
+      yamlPath,
+      readFileSync(yamlPath, 'utf8').replace(
+        'description: Fixture plugin exercising every component type',
+        'description: Updated 100% description',
+      ),
+    )
+    writeFileSync(join(dir, 'GEMINI.md'), 'hand tampered\n')
+    writeFileSync(join(dir, 'release.json'), JSON.stringify({ version: '9.9.9' }) + '\n')
+    writeFileSync(join(dir, 'mcp.json'), '{}')
+
+    const res = runCli(['check', '--format', 'github'], dir)
+    expect(res.status).toBe(3)
+
+    // stderr diagnostics are wrapped in ::stop-commands::<32-hex> ... ::<32-hex>::
+    const stopMatch = /^::stop-commands::([0-9a-f]{32})\n([\s\S]*)\n::([0-9a-f]{32})::\n$/.exec(res.stderr)
+    expect(stopMatch).not.toBeNull()
+    expect(stopMatch![1]).toBe(stopMatch![3])
+    expect(stopMatch![2]).toContain('warning:')
+    expect(stopMatch![2]).toContain('drift: GEMINI.md')
+    expect(stopMatch![2]).toContain('version: release.json')
+    expect(stopMatch![2]).toContain('stale:')
+    expect(stopMatch![2]).toContain('schema:')
+
+    const annotations = res.stdout.trim().split('\n').filter((l) => l.startsWith('::error'))
+    expect(annotations.length).toBeLessThanOrEqual(10)
+    expect(annotations.some((a) => a.startsWith('::error file=GEMINI.md,'))).toBe(true)
+    expect(annotations.some((a) => a.startsWith('::error file=release.json,'))).toBe(true)
+    const staleAnnotations = annotations.filter((a) =>
+      a.startsWith('::error file=everyharness.yaml,title=Stale generated files::'),
+    )
+    expect(staleAnnotations).toHaveLength(1)
+    expect(staleAnnotations[0]).toContain('npx everyharness@1.1.0 generate')
+    expect(staleAnnotations[0]).toMatch(/\b\d+\b/)
+    expect(annotations.some((a) => a.startsWith('::error file=.claude-plugin/plugin.json,title=Schema validation error::'))).toBe(true)
+  })
+
+  it('check --format github caps annotations at 10 when >10 drift errors exist and wraps/escapes ConfigError', () => {
+    // >10 missing generated files -> 10 annotations max
+    const dirMany = tmpPluginDir()
+    runCli(['generate'], dirMany)
+    const manifest = JSON.parse(readFileSync(join(dirMany, '.everyharness', 'manifest.json'), 'utf8')) as {
+      files: Record<string, unknown>
+    }
+    for (const rel of Object.keys(manifest.files).slice(0, 14)) {
+      rmSync(join(dirMany, rel))
+    }
+    const resMany = runCli(['check', '--format', 'github'], dirMany)
+    expect(resMany.status).toBe(3)
+    const manyAnnotations = resMany.stdout.trim().split('\n').filter((l) => l.startsWith('::error'))
+    expect(manyAnnotations).toHaveLength(10)
+
+    // ConfigError with injection characters -> percent-escaped ::error title=Configuration error:: + wrapped stderr
+    const dirErr = tmpPluginDir()
+    writeFileSync(
+      join(dirErr, 'everyharness.yaml'),
+      'name: test-plugin\nversion: "1.0.0"\ndescription: test\nharnesses:\n  "bad\\n::error::forged\\n100%": {}\n',
+    )
+    const resErr = runCli(['check', '--format', 'github'], dirErr)
+    expect(resErr.status).toBe(1)
+    const errOutLines = resErr.stdout.trim().split('\n').filter(Boolean)
+    expect(errOutLines).toHaveLength(1)
+    expect(errOutLines[0]).toMatch(/^::error title=Configuration error::/)
+    expect(errOutLines[0]).toContain('%0A::error::forged%0A')
+    expect(errOutLines[0]).toContain('100%25')
+    const stopMatch = /^::stop-commands::([0-9a-f]{32})\n([\s\S]*)\n::([0-9a-f]{32})::\n$/.exec(resErr.stderr)
+    expect(stopMatch).not.toBeNull()
+    expect(stopMatch![1]).toBe(stopMatch![3])
+    expect(stopMatch![2]).toContain('error:')
   })
 })

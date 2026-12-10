@@ -55,7 +55,7 @@ function isExecutable(path: string): boolean {
  * Windows backslashes.
  */
 export function isAllowedOutputPath(relPath: string): boolean {
-  if (!relPath || relPath.startsWith('/') || relPath.includes('\\') || relPath.includes('\0')) {
+  if (!relPath || relPath.startsWith('/') || relPath.includes('\\') || /[\x00-\x1f\x7f]/.test(relPath)) {
     return false
   }
   const segments = relPath.split('/')

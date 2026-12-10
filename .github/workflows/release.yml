@@ -109,43 +109,24 @@ jobs:
             if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${k}=${v}\n`)
           }
 
+          let oldTagRef = ''
+          try {
+            oldTagRef = execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${majorTag}`], {
+              encoding: 'utf8',
+            }).trim()
+          } catch {
+            oldTagRef = ''
+          }
+
           if (parsed.prerelease.length > 0) {
             console.log(`::notice::Skipping ${majorTag} update for prerelease tag ${refName}`)
             writeOutput('should_update', 'false')
             writeOutput('major_tag', majorTag)
+            writeOutput('old_tag_ref', oldTagRef)
             process.exit(0)
           }
 
-          const tagListRaw = execFileSync('git', ['tag', '-l', `${majorTag}.*.*`], { encoding: 'utf8' })
-          let highestNewer = null
-          for (const tag of tagListRaw.split(/\r?\n/)) {
-            const t = tag.trim()
-            if (!t || !t.startsWith('v')) continue
-            const p = parseSemver(t.slice(1))
-            if (!p || p.major !== parsed.major || p.prerelease.length > 0) continue
-            if (compareSemver(p, parsed) > 0) {
-              if (!highestNewer || compareSemver(p, highestNewer) > 0) highestNewer = p
-            }
-          }
-          if (highestNewer) {
-            console.log(
-              `::notice::Skipping ${majorTag} update: newer stable tag v${highestNewer.raw} already exists (re-running ${refName})`,
-            )
-            writeOutput('should_update', 'false')
-            writeOutput('major_tag', majorTag)
-            process.exit(0)
-          }
-
-          let hasMajorTag = false
-          try {
-            execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${majorTag}^{commit}`], {
-              stdio: 'ignore',
-            })
-            hasMajorTag = true
-          } catch {
-            hasMajorTag = false
-          }
-          if (hasMajorTag) {
+          if (oldTagRef) {
             let targetPkgRaw = ''
             try {
               targetPkgRaw = execFileSync('git', ['show', `refs/tags/${majorTag}:package.json`], { encoding: 'utf8' })
@@ -160,26 +141,63 @@ jobs:
                 targetVer = ''
               }
               const targetParsed = parseSemver(targetVer)
-              if (targetParsed && compareSemver(targetParsed, parsed) > 0) {
+              if (targetParsed && targetParsed.prerelease.length === 0 && compareSemver(targetParsed, parsed) > 0) {
                 console.log(
                   `::notice::Skipping ${majorTag} update: refs/tags/${majorTag} already points to newer package version ${targetVer} (re-running ${refName})`,
                 )
                 writeOutput('should_update', 'false')
                 writeOutput('major_tag', majorTag)
+                writeOutput('old_tag_ref', oldTagRef)
                 process.exit(0)
               }
+            }
+
+            let pointedTagsRaw = ''
+            try {
+              pointedTagsRaw = execFileSync(
+                'git',
+                ['tag', '-l', '--points-at', `refs/tags/${majorTag}^{commit}`, `${majorTag}.*.*`],
+                { encoding: 'utf8' },
+              )
+            } catch {
+              pointedTagsRaw = ''
+            }
+            let highestPointed = null
+            for (const tag of pointedTagsRaw.split(/\r?\n/)) {
+              const t = tag.trim()
+              if (!t || !t.startsWith('v')) continue
+              const p = parseSemver(t.slice(1))
+              if (!p || p.major !== parsed.major || p.prerelease.length > 0) continue
+              if (compareSemver(p, parsed) > 0) {
+                if (!highestPointed || compareSemver(p, highestPointed) > 0) highestPointed = p
+              }
+            }
+            if (highestPointed) {
+              console.log(
+                `::notice::Skipping ${majorTag} update: refs/tags/${majorTag} already points at newer release tag v${highestPointed.raw} (re-running ${refName})`,
+              )
+              writeOutput('should_update', 'false')
+              writeOutput('major_tag', majorTag)
+              writeOutput('old_tag_ref', oldTagRef)
+              process.exit(0)
             }
           }
 
           writeOutput('should_update', 'true')
           writeOutput('major_tag', majorTag)
+          writeOutput('old_tag_ref', oldTagRef)
           EOF
       - name: Update and push major tag
         if: steps.check-major.outputs.should_update == 'true'
         env:
           MAJOR: ${{ steps.check-major.outputs.major_tag }}
+          OLD_TAG_REF: ${{ steps.check-major.outputs.old_tag_ref }}
         run: |
           GIT_COMMITTER_NAME="github-actions[bot]" \
           GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
             git tag -fa "$MAJOR" -m "Release $GITHUB_REF_NAME" "$GITHUB_SHA"
-          git push --force origin "refs/tags/$MAJOR"
+          if [ -n "$OLD_TAG_REF" ]; then
+            git push --force-with-lease="refs/tags/$MAJOR:$OLD_TAG_REF" origin "refs/tags/$MAJOR"
+          else
+            git push origin "refs/tags/$MAJOR"
+          fi

@@ -2,6 +2,7 @@ import { readFileSync, readdirSync, existsSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 import { ConfigError, loadConfig, VERSION_RE, VERSION_MESSAGE, type EveryharnessConfig } from './config.js'
 import { readField, writeField } from './field-edit.js'
+import { assertContainedPath } from './fileset.js'
 import { generate, type GenerateResult } from './generate.js'
 import { checkDrift, loadManifest, MANIFEST_PATH } from './manifest.js'
 
@@ -111,7 +112,7 @@ export function bumpVersion(root: string, newVersion: string): BumpResult {
   // failures and report them together before mutating anything on disk.
   const preflightErrors: string[] = []
   for (const entry of declared) {
-    const abs = join(root, entry.path)
+    const abs = assertContainedPath(root, entry.path)
     if (!existsSync(abs)) continue
     try {
       readField(abs, entry.field)
@@ -126,7 +127,7 @@ export function bumpVersion(root: string, newVersion: string): BumpResult {
 
   const files: BumpFileChange[] = []
   for (const entry of declared) {
-    const abs = join(root, entry.path)
+    const abs = assertContainedPath(root, entry.path)
     if (!existsSync(abs)) {
       files.push({ path: entry.path, field: entry.field, status: 'skipped', newVersion })
       continue
@@ -156,7 +157,7 @@ export function bumpCheck(root: string): CheckResult {
   let anyMissing = false
 
   for (const entry of config.release?.files ?? []) {
-    const abs = join(root, entry.path)
+    const abs = assertContainedPath(root, entry.path)
     if (!existsSync(abs)) {
       files.push({ path: entry.path, field: entry.field })
       anyMissing = true

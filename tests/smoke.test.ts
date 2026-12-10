@@ -110,6 +110,7 @@ describe('workflow and documentation invariants', () => {
     }
 
     expect(parsed.on.push.tags).toEqual(['v*.*.*'])
+    expect(parsed.jobs.publish.permissions).toEqual({ contents: 'read', 'id-token': 'write' })
     const majorJob = parsed.jobs['major-tag']
     expect(majorJob.needs).toBe('publish')
     expect(majorJob['runs-on']).toBe('ubuntu-24.04')
@@ -199,41 +200,25 @@ describe('workflow and documentation invariants', () => {
       return { res, outputs }
     }
 
-    // 1. Initial v1.1.0 release creates/updates v1
+    // 1. Initial v1.1.0 release creates/updates v1 with empty old_tag_ref
     {
       const { repo, shas } = setupRepo([{ version: '1.1.0', withActionYml: true, tag: 'v1.1.0' }])
       const { res, outputs } = runCheckStep(repo, 'v1.1.0', shas[0]!)
       expect(res.status).toBe(0)
       expect(outputs.should_update).toBe('true')
       expect(outputs.major_tag).toBe('v1')
+      expect(outputs.old_tag_ref).toBe('')
     }
 
-    // 2. Re-running older patch v1.1.0 when v1.2.0 exists skips with notice
+    // 2. Re-running older patch v1.1.0 when refs/tags/v1 points at 1.2.0 (via package.json OR a v1.2.0 tag on v1^{commit}) skips with notice
     {
       const { repo, shas } = setupRepo([
         { version: '1.1.0', withActionYml: true, tag: 'v1.1.0' },
         { version: '1.2.0', withActionYml: true, tag: 'v1.2.0' },
       ])
-      execFileSync('git', ['checkout', '--detach', shas[0]!], { cwd: repo, stdio: 'ignore' })
-      const { res, outputs } = runCheckStep(repo, 'v1.1.0', shas[0]!)
-      expect(res.status).toBe(0)
-      expect(outputs.should_update).toBe('false')
-      expect(res.stdout).toContain('::notice::')
-    }
-
-    // 3. Re-running v1.1.0 when refs/tags/v1 already points to package.json 1.2.0 skips with notice
-    {
-      const { repo, shas } = setupRepo([
-        { version: '1.1.0', withActionYml: true, tag: 'v1.1.0' },
-        { version: '1.2.0', withActionYml: true },
-      ])
       execFileSync('git', ['tag', '-a', 'v1', '-m', 'Release v1.2.0', shas[1]!], {
         cwd: repo,
-        env: {
-          ...process.env,
-          GIT_COMMITTER_NAME: 'Test',
-          GIT_COMMITTER_EMAIL: 'test@example.com',
-        },
+        env: { ...process.env, GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' },
         stdio: 'ignore',
       })
       execFileSync('git', ['checkout', '--detach', shas[0]!], { cwd: repo, stdio: 'ignore' })
@@ -243,23 +228,77 @@ describe('workflow and documentation invariants', () => {
       expect(res.stdout).toContain('::notice::')
     }
 
-    // 4. Numeric SemVer precedence: v1.10.0 > v1.2.0 updates, while v1.2.0 < v1.10.0 skips
+    {
+      // Even if package.json at v1^{commit} were older (e.g. 1.0.0), a v1.2.0 tag pointing at v1^{commit} blocks downgrade
+      const { repo, shas } = setupRepo([
+        { version: '1.0.0', withActionYml: true, tag: 'v1.2.0' },
+        { version: '1.1.0', withActionYml: true, tag: 'v1.1.0' },
+      ])
+      execFileSync('git', ['tag', '-a', 'v1', '-m', 'Release v1.2.0', shas[0]!], {
+        cwd: repo,
+        env: { ...process.env, GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' },
+        stdio: 'ignore',
+      })
+      const { res, outputs } = runCheckStep(repo, 'v1.1.0', shas[1]!)
+      expect(res.status).toBe(0)
+      expect(outputs.should_update).toBe('false')
+      expect(res.stdout).toContain('::notice::')
+    }
+
+    // 3. Promotion succeeds even when an unpromoted v1.1.1 tag exists while v1 is absent or still points at 1.0.9
+    {
+      const { repo, shas } = setupRepo([
+        { version: '1.0.9', withActionYml: true, tag: 'v1.0.9' },
+        { version: '1.1.0', withActionYml: true, tag: 'v1.1.0' },
+        { version: '1.1.1', withActionYml: true, tag: 'v1.1.1' },
+      ])
+      // 3a: v1 absent
+      execFileSync('git', ['checkout', '--detach', shas[1]!], { cwd: repo, stdio: 'ignore' })
+      const absentRes = runCheckStep(repo, 'v1.1.0', shas[1]!)
+      expect(absentRes.res.status).toBe(0)
+      expect(absentRes.outputs.should_update).toBe('true')
+      expect(absentRes.outputs.old_tag_ref).toBe('')
+
+      // 3b: v1 still points at 1.0.9
+      execFileSync('git', ['tag', '-a', 'v1', '-m', 'Release v1.0.9', shas[0]!], {
+        cwd: repo,
+        env: { ...process.env, GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' },
+        stdio: 'ignore',
+      })
+      const v1Oid = execFileSync('git', ['rev-parse', 'refs/tags/v1'], { cwd: repo, encoding: 'utf8' }).trim()
+      const olderRes = runCheckStep(repo, 'v1.1.0', shas[1]!)
+      expect(olderRes.res.status).toBe(0)
+      expect(olderRes.outputs.should_update).toBe('true')
+      expect(olderRes.outputs.old_tag_ref).toBe(v1Oid)
+    }
+
+    // 4. Numeric SemVer precedence: v1.10.0 > v1.2.0 updates when v1 points at 1.2.0, while v1.2.0 < v1.10.0 skips when v1 points at 1.10.0
     {
       const { repo, shas } = setupRepo([
         { version: '1.2.0', withActionYml: true, tag: 'v1.2.0' },
         { version: '1.10.0', withActionYml: true, tag: 'v1.10.0' },
       ])
+      execFileSync('git', ['tag', '-a', 'v1', '-m', 'Release v1.2.0', shas[0]!], {
+        cwd: repo,
+        env: { ...process.env, GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' },
+        stdio: 'ignore',
+      })
       const higher = runCheckStep(repo, 'v1.10.0', shas[1]!)
       expect(higher.res.status).toBe(0)
       expect(higher.outputs.should_update).toBe('true')
 
+      execFileSync('git', ['tag', '-fa', 'v1', '-m', 'Release v1.10.0', shas[1]!], {
+        cwd: repo,
+        env: { ...process.env, GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' },
+        stdio: 'ignore',
+      })
       execFileSync('git', ['checkout', '--detach', shas[0]!], { cwd: repo, stdio: 'ignore' })
       const lower = runCheckStep(repo, 'v1.2.0', shas[0]!)
       expect(lower.res.status).toBe(0)
       expect(lower.outputs.should_update).toBe('false')
     }
 
-    // 5. Prerelease tag v1.2.0-rc.1 does not block stable v1.1.0 promotion
+    // 5. Prerelease tag v1.2.0-rc.1 on v1^{commit} does not block stable v1.1.0 promotion, and prereleases skip major-tag update
     {
       const { repo, shas } = setupRepo([
         { version: '1.1.0', withActionYml: true, tag: 'v1.1.0' },
@@ -269,6 +308,10 @@ describe('workflow and documentation invariants', () => {
       const { res, outputs } = runCheckStep(repo, 'v1.1.0', shas[0]!)
       expect(res.status).toBe(0)
       expect(outputs.should_update).toBe('true')
+
+      const pre = runCheckStep(repo, 'v1.2.0-rc.1', shas[1]!)
+      expect(pre.res.status).toBe(0)
+      expect(pre.outputs.should_update).toBe('false')
     }
 
     // 6. Missing action.yml fails immediately with ::error::
@@ -279,15 +322,21 @@ describe('workflow and documentation invariants', () => {
       expect(res.stdout).toContain('::error::')
     }
 
-    // 7. Update and push step creates annotated v1 tag without relying on global git config
+    // 7. Update and push step creates initial v1 tag, performs leased forward update, and rejects stale lease
     {
       const pushStep = parsed.jobs['major-tag'].steps.find((s) => s.if?.includes('should_update'))
       expect(pushStep?.run).toBeTruthy()
       const bare = makeTempDir('eh-rel-bare-')
       execFileSync('git', ['init', '--bare', bare], { stdio: 'ignore' })
-      const { repo, shas } = setupRepo([{ version: '1.1.0', withActionYml: true, tag: 'v1.1.0' }])
+      const { repo, shas } = setupRepo([
+        { version: '1.0.9', withActionYml: true, tag: 'v1.0.9' },
+        { version: '1.1.0', withActionYml: true, tag: 'v1.1.0' },
+        { version: '1.2.0', withActionYml: true, tag: 'v1.2.0' },
+      ])
       execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: repo, stdio: 'ignore' })
-      const pushRes = spawnSync('bash', ['-euo', 'pipefail', '-c', pushStep!.run!], {
+
+      // 7a: Initial creation (OLD_TAG_REF='')
+      const pushInit = spawnSync('bash', ['-euo', 'pipefail', '-c', pushStep!.run!], {
         cwd: repo,
         env: {
           ...process.env,
@@ -295,16 +344,59 @@ describe('workflow and documentation invariants', () => {
           GIT_CONFIG_NOSYSTEM: '1',
           HOME: repo,
           MAJOR: 'v1',
-          GITHUB_REF_NAME: 'v1.1.0',
+          OLD_TAG_REF: '',
+          GITHUB_REF_NAME: 'v1.0.9',
           GITHUB_SHA: shas[0]!,
         },
         encoding: 'utf8',
       })
-      expect(pushRes.status).toBe(0)
-      const remoteTarget = execFileSync('git', ['--git-dir', bare, 'rev-parse', 'refs/tags/v1^{commit}'], {
+      expect(pushInit.status).toBe(0)
+      expect(
+        execFileSync('git', ['--git-dir', bare, 'rev-parse', 'refs/tags/v1^{commit}'], { encoding: 'utf8' }).trim(),
+      ).toBe(shas[0]!)
+      const firstTagOid = execFileSync('git', ['--git-dir', bare, 'rev-parse', 'refs/tags/v1'], {
         encoding: 'utf8',
       }).trim()
-      expect(remoteTarget).toBe(shas[0]!)
+
+      // 7b: Leased forward update from v1.0.9 -> v1.1.0
+      const pushLeaseOk = spawnSync('bash', ['-euo', 'pipefail', '-c', pushStep!.run!], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_CONFIG_NOSYSTEM: '1',
+          HOME: repo,
+          MAJOR: 'v1',
+          OLD_TAG_REF: firstTagOid,
+          GITHUB_REF_NAME: 'v1.1.0',
+          GITHUB_SHA: shas[1]!,
+        },
+        encoding: 'utf8',
+      })
+      expect(pushLeaseOk.status).toBe(0)
+      expect(
+        execFileSync('git', ['--git-dir', bare, 'rev-parse', 'refs/tags/v1^{commit}'], { encoding: 'utf8' }).trim(),
+      ).toBe(shas[1]!)
+
+      // 7c: Stale lease (passing firstTagOid after remote moved to v1.1.0) must be rejected
+      const pushStaleLease = spawnSync('bash', ['-euo', 'pipefail', '-c', pushStep!.run!], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_CONFIG_NOSYSTEM: '1',
+          HOME: repo,
+          MAJOR: 'v1',
+          OLD_TAG_REF: firstTagOid,
+          GITHUB_REF_NAME: 'v1.2.0',
+          GITHUB_SHA: shas[2]!,
+        },
+        encoding: 'utf8',
+      })
+      expect(pushStaleLease.status).not.toBe(0)
+      expect(
+        execFileSync('git', ['--git-dir', bare, 'rev-parse', 'refs/tags/v1^{commit}'], { encoding: 'utf8' }).trim(),
+      ).toBe(shas[1]!)
     }
   })
 
@@ -318,6 +410,10 @@ describe('workflow and documentation invariants', () => {
     expect(readme).toContain('prime-radiant-inc/everyharness@v1')
     expect(readme).toContain('GITHUB_TOKEN')
     expect(readme).toContain('drift: overwrite')
+    expect(readme).toContain('drift: fail')
+    expect(readme).toContain('version: manifest')
+    expect(readme).toContain('### Without Third-Party Actions (Plain CLI)')
+    expect(readme).toContain('npx --yes everyharness@1.1.0 check --format github')
     expect(readme).toContain('npx everyharness@1 check')
     for (const key of [
       'mode',

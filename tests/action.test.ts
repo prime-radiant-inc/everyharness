@@ -58,12 +58,17 @@ interface FakeNpmOptions {
     | 'network'
     | 'transitive-e404'
   sourceBuildMode?: 'copy-dist' | 'fail-ci'
+  customCliScript?: string
 }
 
 interface FakeNpmHandle {
   binDir: string
   logPath: string
-  readCalls: () => Array<{ args: string[]; cwd: string }>
+  readCalls: () => Array<{
+    args: string[]
+    cwd: string
+    env: { NODE_ENV: string | null; npm_config_omit: string | null; npm_config_production: string | null }
+  }>
 }
 
 function createOfflineNpmShim(opts: FakeNpmOptions = {}): FakeNpmHandle {
@@ -81,7 +86,18 @@ const LOG_PATH = ${JSON.stringify(logPath)}
 const OPTS = ${JSON.stringify(opts)}
 
 const args = process.argv.slice(2)
-appendFileSync(LOG_PATH, JSON.stringify({ args, cwd: process.cwd() }) + '\\n')
+appendFileSync(
+  LOG_PATH,
+  JSON.stringify({
+    args,
+    cwd: process.cwd(),
+    env: {
+      NODE_ENV: process.env.NODE_ENV ?? null,
+      npm_config_omit: process.env.npm_config_omit ?? null,
+      npm_config_production: process.env.npm_config_production ?? null,
+    },
+  }) + '\\n',
+)
 
 const cmd = args[0]
 
@@ -216,6 +232,9 @@ if (cmd === 'install') {
     JSON.stringify({ ...basePkg, version: installedVersion }, null, 2),
   )
   cpSync(join(REPO_ROOT, 'dist'), join(pkgDir, 'dist'), { recursive: true })
+  if (OPTS.customCliScript) {
+    writeFileSync(join(pkgDir, 'dist', 'cli.js'), OPTS.customCliScript, 'utf8')
+  }
   cpSync(join(REPO_ROOT, 'schemas'), join(pkgDir, 'schemas'), { recursive: true })
   cpSync(join(REPO_ROOT, 'checks'), join(pkgDir, 'checks'), { recursive: true })
   symlinkSync(join(REPO_ROOT, 'node_modules'), join(prefix, 'node_modules', 'everyharness', 'node_modules'), 'dir')
@@ -239,7 +258,14 @@ process.exit(1)
         .trim()
         .split('\n')
         .filter(Boolean)
-        .map((line) => JSON.parse(line) as { args: string[]; cwd: string })
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              args: string[]
+              cwd: string
+              env: { NODE_ENV: string | null; npm_config_omit: string | null; npm_config_production: string | null }
+            },
+        )
     },
   }
 }
@@ -432,6 +458,111 @@ describe('Workflow escaping and annotation formatting (Review Focus #4)', () => 
     expect(errorLines[0]).toContain('100%25')
   })
 
+  it('wraps raw CLI stdout/stderr containing multiline ::error:: / ::add-mask:: inside ::stop-commands::<token>', async () => {
+    const { workspace } = createCleanGeneratedRepo()
+    const customCliScript = `
+process.stdout.write("normal out\\n::error::forged-out\\n::add-mask::secret-out")
+process.stderr.write("normal err\\n::error::forged-err\\n::add-mask::secret-err")
+process.exit(0)
+`
+    const npm = createOfflineNpmShim({ installedVersion: '1.1.0', customCliScript })
+    const tempRoot = makeTempDir('eh-stopcmd-')
+    const outFile = join(tempRoot, 'github-output.txt')
+    const streams = makeMemoryStreams()
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: workspace,
+        GITHUB_OUTPUT: outFile,
+        INPUT_MODE: 'check',
+        INPUT_VERSION: '1.1.0',
+      },
+    })
+
+    expect(res.exitCode).toBe(0)
+    const outMatch = /^::stop-commands::([0-9a-f]{32})\n([\s\S]*)\n::([0-9a-f]{32})::\n$/.exec(streams.getStdout())
+    expect(outMatch).not.toBeNull()
+    expect(outMatch![1]).toBe(outMatch![3])
+    expect(outMatch![2]).toContain('::error::forged-out')
+    expect(outMatch![2]).toContain('::add-mask::secret-out')
+
+    const errMatch = /^::stop-commands::([0-9a-f]{32})\n([\s\S]*)\n::([0-9a-f]{32})::\n$/.exec(streams.getStderr())
+    expect(errMatch).not.toBeNull()
+    expect(errMatch![1]).toBe(errMatch![3])
+    expect(errMatch![2]).toContain('::error::forged-err')
+    expect(errMatch![2]).toContain('::add-mask::secret-err')
+  })
+
+  it('collapses 13+ stale items into 1 Stale generated files annotation without crowding out drift/version/schema, and renders errors above collapsed warnings in summary', async () => {
+    const { workspace, workdir } = createCleanGeneratedRepo()
+    const yamlPath = join(workdir, 'everyharness.yaml')
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('    manifest:\n', '    manifest:\n      name: null\n'))
+    generate(workdir)
+
+    // Edit description -> 13+ stale lines; tamper GEMINI.md -> drift; mismatch release.json -> version; keep .claude-plugin/plugin.json schema error
+    writeFileSync(
+      yamlPath,
+      readFileSync(yamlPath, 'utf8').replace(
+        'description: Fixture plugin exercising every component type',
+        'description: Updated description triggering 13+ stale files',
+      ),
+    )
+    writeFileSync(join(workdir, 'GEMINI.md'), 'hand tampered\n')
+    writeFileSync(join(workdir, 'release.json'), JSON.stringify({ version: '9.9.9' }) + '\n')
+
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-collapse-')
+    const outFile = join(tempRoot, 'github-output.txt')
+    const summaryFile = join(tempRoot, 'github-summary.md')
+    const streams = makeMemoryStreams()
+
+    const result = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_STEP_SUMMARY: summaryFile,
+        INPUT_MODE: 'check',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(result.exitCode).toBe(3)
+    const errorLines = streams
+      .getStdout()
+      .split('\n')
+      .filter((l) => l.startsWith('::error'))
+    expect(errorLines.length).toBeLessThanOrEqual(10)
+    const staleAnns = errorLines.filter((l) => l.startsWith('::error file=everyharness.yaml,title=Stale generated files::'))
+    expect(staleAnns).toHaveLength(1)
+    expect(staleAnns[0]).toContain('npx everyharness@1.1.0 generate')
+    expect(errorLines.some((l) => l.startsWith('::error file=GEMINI.md,'))).toBe(true)
+    expect(errorLines.some((l) => l.startsWith('::error file=release.json,'))).toBe(true)
+    expect(errorLines.some((l) => l.startsWith('::error file=.claude-plugin/plugin.json,title=Schema validation error::'))).toBe(true)
+
+    const summary = readFileSync(summaryFile, 'utf8')
+    const diagIdx = summary.indexOf('#### Diagnostics')
+    const detailsIdx = summary.indexOf('<details>')
+    expect(diagIdx).toBeGreaterThan(-1)
+    expect(detailsIdx).toBeGreaterThan(diagIdx)
+    expect(summary).toMatch(/<summary>Warnings \(\d+\)<\/summary>/)
+    const diagSection = summary.slice(diagIdx, detailsIdx)
+    expect(diagSection).not.toContain('`warning: ')
+    expect(diagSection).toContain('drift: GEMINI.md')
+    expect(summary.slice(detailsIdx)).toContain('`warning: ')
+  })
+
   it('truncates GITHUB_STEP_SUMMARY strictly under 1 MiB on valid UTF-8 boundaries', () => {
     const tempRoot = makeTempDir('eh-summary-')
     const summaryFile = join(tempRoot, 'summary.md')
@@ -556,44 +687,13 @@ describe('CLI version resolution & no-downgrade guard (offline npm shim)', () =>
     expect(installCall!.args).toContain('everyharness@1.1.0')
   })
 
-  it('default version="" falls back to source build on top-level E404/ETARGET and does NOT fall back on E500, network error, scoped E404, or transitive E404', async () => {
-    for (const mode of ['e404', 'e404-tarball', 'etarget'] as const) {
-      const { workspace } = createCleanGeneratedRepo()
-      const npm = createOfflineNpmShim({ installMode: mode })
-      const tempRoot = makeTempDir('eh-fb-')
-      const outFile = join(tempRoot, 'github-output.txt')
-      const streams = makeMemoryStreams()
-
-      const res = await runAction({
-        platform: 'linux',
-        actionRoot: REPO_ROOT,
-        stdout: streams.stdout,
-        stderr: streams.stderr,
-        env: {
-          PATH: `${npm.binDir}:${process.env.PATH}`,
-          RUNNER_TEMP: tempRoot,
-          GITHUB_WORKSPACE: workspace,
-          GITHUB_OUTPUT: outFile,
-          INPUT_MODE: 'check',
-          INPUT_VERSION: '',
-        },
-      })
-
-      expect(res.exitCode, mode).toBe(0)
-      expect(res.outputs['resolved-version'], mode).toBe('source@1.1.0')
-      expect(streams.getStdout(), mode).toContain('::notice::')
-      const ciCall = npm.readCalls().find((c) => c.args[0] === 'ci')
-      expect(ciCall, mode).toBeDefined()
-      expect(ciCall!.args).toContain('--ignore-scripts')
-      expect(ciCall!.args).toContain('--no-audit')
-      expect(ciCall!.args).toContain('--no-fund')
-    }
-
-    for (const failMode of ['e500', 'network', 'transitive-e404', 'e404-scoped-other'] as const) {
+  it('default version="" fails cleanly on npm errors (including E404/ETARGET) without silent fallback to source', async () => {
+    for (const failMode of ['e404', 'e404-tarball', 'etarget', 'e500', 'network', 'transitive-e404', 'e404-scoped-other'] as const) {
       const { workspace } = createCleanGeneratedRepo()
       const npm = createOfflineNpmShim({ installMode: failMode })
       const tempRoot = makeTempDir('eh-nofb-')
       const outFile = join(tempRoot, 'github-output.txt')
+      const summaryFile = join(tempRoot, 'github-summary.md')
       const streams = makeMemoryStreams()
 
       const res = await runAction({
@@ -606,6 +706,7 @@ describe('CLI version resolution & no-downgrade guard (offline npm shim)', () =>
           RUNNER_TEMP: tempRoot,
           GITHUB_WORKSPACE: workspace,
           GITHUB_OUTPUT: outFile,
+          GITHUB_STEP_SUMMARY: summaryFile,
           INPUT_MODE: 'check',
           INPUT_VERSION: '',
         },
@@ -614,6 +715,53 @@ describe('CLI version resolution & no-downgrade guard (offline npm shim)', () =>
       expect(res.exitCode, failMode).toBe(1)
       expect(res.outputs['resolved-version'], failMode).toBe('')
       expect(npm.readCalls().some((c) => c.args[0] === 'ci'), failMode).toBe(false)
+      expect(streams.getStdout(), failMode).toContain('::error')
+      expect(readFileSync(summaryFile, 'utf8'), failMode).toContain('Failed')
+    }
+  })
+
+  it('accepts npm semver ranges (^1.1.0, ~1.1.0) when resolved >= 1.1.0 and overrides NODE_ENV=production in buildFromSource', () => {
+    const { workdir } = createCleanGeneratedRepo()
+
+    for (const range of ['^1.1.0', '~1.1.0']) {
+      const npm = createOfflineNpmShim({ installedVersion: '1.1.0' })
+      const tempRoot = makeTempDir('eh-range-')
+      const res = resolveCli({
+        versionInput: range,
+        workdir,
+        actionRoot: REPO_ROOT,
+        tempRoot,
+        env: { PATH: `${npm.binDir}:${process.env.PATH}` },
+      })
+      expect(res.cliVersion).toBe('1.1.0')
+      const installCall = npm.readCalls().find((c) => c.args[0] === 'install')
+      expect(installCall?.args).toContain(`everyharness@${range}`)
+    }
+
+    // buildFromSource must force devDependencies install even if caller sets NODE_ENV=production
+    {
+      const npm = createOfflineNpmShim()
+      const tempRoot = makeTempDir('eh-prod-src-')
+      const res = resolveCli({
+        versionInput: 'source',
+        workdir,
+        actionRoot: REPO_ROOT,
+        tempRoot,
+        env: {
+          PATH: `${npm.binDir}:${process.env.PATH}`,
+          NODE_ENV: 'production',
+          npm_config_omit: 'dev',
+          npm_config_production: 'true',
+        },
+      })
+      expect(res.resolvedVersionLabel).toBe('source@1.1.0')
+      const ciCall = npm.readCalls().find((c) => c.args[0] === 'ci')
+      expect(ciCall).toBeDefined()
+      expect(ciCall!.env).toEqual({
+        NODE_ENV: 'development',
+        npm_config_omit: '',
+        npm_config_production: 'false',
+      })
     }
   })
 
@@ -1029,7 +1177,7 @@ describe('mode: check end-to-end execution', () => {
     ])
     expect(parsed.inputs.mode.default).toBe('check')
     expect(parsed.inputs.version.default).toBe('')
-    expect(parsed.inputs.drift.default).toBe('fail')
+    expect(parsed.inputs.drift.default).toBe('')
     expect(parsed.inputs['working-directory'].default).toBe('.')
     expect(parsed.inputs['commit-message'].default).toBe('chore: regenerate everyharness files')
     expect(Object.keys(parsed.outputs).sort()).toEqual([
@@ -1040,7 +1188,7 @@ describe('mode: check end-to-end execution', () => {
     ])
   })
 
-  it('emits ::error on file=README.md (not "README.md install section") when README.md install markers are stale', async () => {
+  it('emits collapsed Stale generated files annotation on everyharness.yaml when README.md install markers are stale', async () => {
     const { workspace, workdir } = createCleanGeneratedRepo('packages/my-plugin')
     writeFileSync(
       join(workdir, 'README.md'),
@@ -1050,6 +1198,7 @@ describe('mode: check end-to-end execution', () => {
     const npm = createOfflineNpmShim()
     const tempRoot = makeTempDir('eh-readme-stale-')
     const outFile = join(tempRoot, 'github-output.txt')
+    const summaryFile = join(tempRoot, 'github-summary.md')
     const streams = makeMemoryStreams()
 
     const result = await runAction({
@@ -1062,6 +1211,7 @@ describe('mode: check end-to-end execution', () => {
         RUNNER_TEMP: tempRoot,
         GITHUB_WORKSPACE: workspace,
         GITHUB_OUTPUT: outFile,
+        GITHUB_STEP_SUMMARY: summaryFile,
         INPUT_MODE: 'check',
         INPUT_VERSION: 'source',
         'INPUT_WORKING-DIRECTORY': 'packages/my-plugin',
@@ -1070,9 +1220,15 @@ describe('mode: check end-to-end execution', () => {
 
     expect(result.exitCode).toBe(3)
     expect(result.outputs.changed).toBe('true')
-    const out = streams.getStdout()
-    expect(out).toContain('::error file=packages/my-plugin/README.md,title=Outdated README install section::')
-    expect(out).not.toContain('README.md install section,')
+    const errorLines = streams
+      .getStdout()
+      .split('\n')
+      .filter((l) => l.startsWith('::error'))
+    expect(errorLines).toHaveLength(1)
+    expect(errorLines[0]).toContain('::error file=packages/my-plugin/everyharness.yaml,title=Stale generated files::')
+    expect(errorLines[0]).toContain('1 stale')
+    expect(errorLines[0]).toContain('npx everyharness@1.1.0 generate --dir packages/my-plugin')
+    expect(readFileSync(summaryFile, 'utf8')).toContain('README.md')
   })
 })
 
@@ -1098,7 +1254,18 @@ const LOG_PATH = ${JSON.stringify(logPath)}
 const EXTRA_COMMIT_BYTES = ${Number(opts.extraStdoutOnCommitBytes ?? 0)}
 
 const args = process.argv.slice(2)
-appendFileSync(LOG_PATH, JSON.stringify({ args, cwd: process.cwd() }) + '\\n')
+appendFileSync(
+  LOG_PATH,
+  JSON.stringify({
+    args,
+    cwd: process.cwd(),
+    env: {
+      NODE_ENV: process.env.NODE_ENV ?? null,
+      npm_config_omit: process.env.npm_config_omit ?? null,
+      npm_config_production: process.env.npm_config_production ?? null,
+    },
+  }) + '\\n',
+)
 
 const res = spawnSync(REAL_GIT, args, { stdio: ['inherit', 'pipe', 'pipe'] })
 if (res.stdout && res.stdout.length > 0) writeSync(1, res.stdout)
@@ -1128,7 +1295,14 @@ process.exit(res.status ?? 1)
         .trim()
         .split('\n')
         .filter(Boolean)
-        .map((line) => JSON.parse(line) as { args: string[]; cwd: string })
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              args: string[]
+              cwd: string
+              env: { NODE_ENV: string | null; npm_config_omit: string | null; npm_config_production: string | null }
+            },
+        )
     },
   }
 }
@@ -1852,12 +2026,12 @@ describe('mode: commit end-to-end execution with bare git remotes', () => {
     }
   })
 
-  it('blocks hand-edited drift under drift=fail and regenerates under drift=overwrite', async () => {
-    const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+  it('blocks hand-edited drift under drift=fail (with --dir when nested) and regenerates by default (drift="" -> overwrite) and under drift=overwrite', async () => {
+    const fixture = createGitPluginWithBareRemote({ branch: 'feat/x', subDir: 'packages/my-plugin' })
     const claudePluginPath = join(fixture.workdir, '.claude-plugin', 'plugin.json')
     const handEdited = readFileSync(claudePluginPath, 'utf8').replace('kitchen-sink', 'hand-edited-name')
     writeFileSync(claudePluginPath, handEdited)
-    runGit(['add', '.claude-plugin/plugin.json'], fixture.workspace)
+    runGit(['add', 'packages/my-plugin/.claude-plugin/plugin.json'], fixture.workspace)
     const driftSha = gitCommitAsTestUser(fixture.workspace, 'hand edit generated file')
     runGit(['push', 'origin', 'feat/x'], fixture.workspace)
 
@@ -1883,6 +2057,7 @@ describe('mode: commit end-to-end execution with bare git remotes', () => {
         INPUT_MODE: 'commit',
         INPUT_DRIFT: 'fail',
         INPUT_VERSION: 'source',
+        'INPUT_WORKING-DIRECTORY': 'packages/my-plugin',
       },
     })
 
@@ -1891,38 +2066,40 @@ describe('mode: commit end-to-end execution with bare git remotes', () => {
     expect(resFail.outputs.committed).toBe('false')
     expect(readFileSync(claudePluginPath, 'utf8')).toBe(handEdited)
     expect(streamsFail.getStdout()).toContain('drift: overwrite')
+    expect(streamsFail.getStdout()).toContain('npx everyharness@1.1.0 generate --dir packages/my-plugin')
     expect(readFileSync(summaryFail, 'utf8')).toContain('drift: overwrite')
     expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
       driftSha,
     )
 
-    const outOverwrite = join(tempRoot, 'out-overwrite.txt')
-    const streamsOverwrite = makeMemoryStreams()
-    const resOverwrite = await runAction({
+    // Default drift='' in mode: commit resolves to 'overwrite' and commits over hand-edited manifest-tracked files
+    const outDefaultOverwrite = join(tempRoot, 'out-default-overwrite.txt')
+    const streamsDefaultOverwrite = makeMemoryStreams()
+    const resDefaultOverwrite = await runAction({
       platform: 'linux',
       actionRoot: REPO_ROOT,
-      stdout: streamsOverwrite.stdout,
-      stderr: streamsOverwrite.stderr,
+      stdout: streamsDefaultOverwrite.stdout,
+      stderr: streamsDefaultOverwrite.stderr,
       env: {
         PATH: `${npm.binDir}:${process.env.PATH}`,
         RUNNER_TEMP: tempRoot,
         GITHUB_WORKSPACE: fixture.workspace,
-        GITHUB_OUTPUT: outOverwrite,
+        GITHUB_OUTPUT: outDefaultOverwrite,
         GITHUB_EVENT_NAME: 'push',
         GITHUB_REF: 'refs/heads/feat/x',
         INPUT_MODE: 'commit',
-        INPUT_DRIFT: 'overwrite',
         INPUT_VERSION: 'source',
+        'INPUT_WORKING-DIRECTORY': 'packages/my-plugin',
       },
     })
 
-    expect(resOverwrite.exitCode).toBe(0)
-    expect(resOverwrite.outputs.changed).toBe('true')
-    expect(resOverwrite.outputs.committed).toBe('true')
-    expect(streamsOverwrite.getStdout()).toContain('::notice::')
+    expect(resDefaultOverwrite.exitCode).toBe(0)
+    expect(resDefaultOverwrite.outputs.changed).toBe('true')
+    expect(resDefaultOverwrite.outputs.committed).toBe('true')
+    expect(streamsDefaultOverwrite.getStdout()).toContain('::notice::')
     expect(readFileSync(claudePluginPath, 'utf8')).toContain('"name": "kitchen-sink"')
     expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
-      resOverwrite.outputs['commit-sha'],
+      resDefaultOverwrite.outputs['commit-sha'],
     )
   })
 
@@ -2370,5 +2547,189 @@ describe('mode: commit end-to-end execution with bare git remotes', () => {
       'packages/my-plugin/hooks/everyharness/run-hook.cmd',
       'packages/my-plugin/hooks/everyharness/session-start',
     ])
+
+    const statusCalls = gitShim.readCalls().filter((c) => c.args.includes('status'))
+    expect(statusCalls.length).toBeGreaterThan(0)
+    expect(statusCalls[0].args[0]).toBe('--literal-pathspecs')
+
+    const addCalls = gitShim.readCalls().filter((c) => c.args.includes('add'))
+    expect(addCalls.length).toBeGreaterThan(0)
+    expect(addCalls[0].args[0]).toBe('--literal-pathspecs')
+  })
+
+  it('rejects disallowed write events in mode: commit and binds workflow_dispatch GITHUB_REF', async () => {
+    for (const evt of ['workflow_run', 'schedule', 'issue_comment', '']) {
+      const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+      const npm = createOfflineNpmShim()
+      const tempRoot = makeTempDir('eh-evt-deny-')
+      const outFile = join(tempRoot, 'out.txt')
+      const summaryFile = join(tempRoot, 'summary.md')
+      const streams = makeMemoryStreams()
+
+      const res = await runAction({
+        platform: 'linux',
+        actionRoot: REPO_ROOT,
+        stdout: streams.stdout,
+        stderr: streams.stderr,
+        env: {
+          PATH: `${npm.binDir}:${process.env.PATH}`,
+          RUNNER_TEMP: tempRoot,
+          GITHUB_WORKSPACE: fixture.workspace,
+          GITHUB_OUTPUT: outFile,
+          GITHUB_STEP_SUMMARY: summaryFile,
+          GITHUB_EVENT_NAME: evt,
+          GITHUB_REF: 'refs/heads/feat/x',
+          INPUT_MODE: 'commit',
+          INPUT_VERSION: 'source',
+        },
+      })
+
+      expect(res.exitCode, evt || 'empty').toBe(1)
+      expect(res.outputs.committed, evt || 'empty').toBe('false')
+      expect(streams.getStdout(), evt || 'empty').toContain('::error')
+      expect(readFileSync(summaryFile, 'utf8'), evt || 'empty').toContain('Failed')
+    }
+
+    // workflow_dispatch with mismatched GITHUB_REF is rejected
+    {
+      const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+      const npm = createOfflineNpmShim()
+      const tempRoot = makeTempDir('eh-wd-mismatch-')
+      const outFile = join(tempRoot, 'out.txt')
+      const streams = makeMemoryStreams()
+
+      const res = await runAction({
+        platform: 'linux',
+        actionRoot: REPO_ROOT,
+        stdout: streams.stdout,
+        stderr: streams.stderr,
+        env: {
+          PATH: `${npm.binDir}:${process.env.PATH}`,
+          RUNNER_TEMP: tempRoot,
+          GITHUB_WORKSPACE: fixture.workspace,
+          GITHUB_OUTPUT: outFile,
+          GITHUB_EVENT_NAME: 'workflow_dispatch',
+          GITHUB_REF: 'refs/heads/other-branch',
+          INPUT_MODE: 'commit',
+          INPUT_VERSION: 'source',
+        },
+      })
+
+      expect(res.exitCode).toBe(1)
+      expect(res.outputs.committed).toBe('false')
+      expect(streams.getStdout()).toContain('feat/x')
+      expect(streams.getStdout()).toContain('other-branch')
+    }
+
+    // workflow_dispatch with matching GITHUB_REF succeeds
+    {
+      const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+      const yamlPath = join(fixture.workdir, 'everyharness.yaml')
+      writeFileSync(
+        yamlPath,
+        readFileSync(yamlPath, 'utf8').replace(
+          'description: Fixture plugin exercising every component type',
+          'description: Workflow dispatch commit',
+        ),
+      )
+      runGit(['add', 'everyharness.yaml'], fixture.workspace)
+      gitCommitAsTestUser(fixture.workspace, 'stale for workflow_dispatch')
+      runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+      const npm = createOfflineNpmShim()
+      const tempRoot = makeTempDir('eh-wd-ok-')
+      const outFile = join(tempRoot, 'out.txt')
+      const summaryFile = join(tempRoot, 'summary.md')
+      const streams = makeMemoryStreams()
+
+      const res = await runAction({
+        platform: 'linux',
+        actionRoot: REPO_ROOT,
+        stdout: streams.stdout,
+        stderr: streams.stderr,
+        env: {
+          PATH: `${npm.binDir}:${process.env.PATH}`,
+          RUNNER_TEMP: tempRoot,
+          GITHUB_WORKSPACE: fixture.workspace,
+          GITHUB_OUTPUT: outFile,
+          GITHUB_STEP_SUMMARY: summaryFile,
+          GITHUB_EVENT_NAME: 'workflow_dispatch',
+          GITHUB_REF: 'refs/heads/feat/x',
+          INPUT_MODE: 'commit',
+          INPUT_VERSION: 'source',
+        },
+      })
+
+      expect(res.exitCode).toBe(0)
+      expect(res.outputs.committed).toBe('true')
+      expect(res.outputs['commit-sha']).toMatch(/^[0-9a-f]{40}$/)
+    }
+  })
+
+  it('writes failure summary on unexpected throw in outer catch block and omits Warnings <details> when zero warnings exist', async () => {
+    const { workspace } = createCleanGeneratedRepo()
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-outer-catch-')
+    const outFile = join(tempRoot, 'out.txt')
+    const summaryFile = join(tempRoot, 'summary.md')
+    const streams = makeMemoryStreams()
+
+    // version: manifest with missing manifest throws inside resolveCli -> outer catch
+    rmSync(join(workspace, MANIFEST_PATH))
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_STEP_SUMMARY: summaryFile,
+        INPUT_MODE: 'commit',
+        INPUT_VERSION: 'manifest',
+      },
+    })
+
+    expect(res.exitCode).toBe(1)
+    expect(streams.getStdout()).toContain('::error')
+    const summary = readFileSync(summaryFile, 'utf8')
+    expect(summary).toContain('### everyharness commit')
+    expect(summary).toContain('Failed')
+    expect(summary).toContain(MANIFEST_PATH)
+
+    // Failure with zero warnings must omit <details> / Warnings section
+    const { workspace: wsNoWarn } = createCleanGeneratedRepo()
+    const npmNoWarn = createOfflineNpmShim({
+      installedVersion: '1.1.0',
+      customCliScript: `
+process.stderr.write("drift: GEMINI.md was modified after generation (regenerate, or move the change into harnesses.<name>.manifest)\\n")
+process.exit(3)
+`,
+    })
+    const summaryNoWarn = join(tempRoot, 'summary-nowarn.md')
+    const streamsNoWarn = makeMemoryStreams()
+    const resNoWarn = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streamsNoWarn.stdout,
+      stderr: streamsNoWarn.stderr,
+      env: {
+        PATH: `${npmNoWarn.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: wsNoWarn,
+        GITHUB_OUTPUT: join(tempRoot, 'out-nowarn.txt'),
+        GITHUB_STEP_SUMMARY: summaryNoWarn,
+        INPUT_MODE: 'check',
+        INPUT_VERSION: '1.1.0',
+      },
+    })
+    expect(resNoWarn.exitCode).toBe(3)
+    const noWarnText = readFileSync(summaryNoWarn, 'utf8')
+    expect(noWarnText).toContain('#### Diagnostics')
+    expect(noWarnText).toContain('drift: GEMINI.md')
+    expect(noWarnText).not.toContain('<details>')
+    expect(noWarnText).not.toContain('Warnings (')
   })
 })

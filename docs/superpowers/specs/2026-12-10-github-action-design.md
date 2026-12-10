@@ -16,10 +16,10 @@ At the same time, supply-chain-conscious maintainers avoid opaque or dependency-
 ### Goals
 - Ship CLI `1.1.0` with `everyharness generate --check`, an umbrella `everyharness check` subcommand, realpath symlink containment, and output-namespace bounds on manifest ownership/pruning.
 - Ship a root `action.yml` in `prime-radiant-inc/everyharness` usable as `uses: prime-radiant-inc/everyharness@v1`, `@vX.Y.Z` (`>= v1.1.0`), or `@<commit-sha>`.
-- Support `mode: check` (default, read-only CI gate) and `mode: commit` (opt-in regeneration and leased fast-forward push on Linux/macOS runners), plus `drift: fail | overwrite` (default `fail`) for Node-free post-merge-conflict recovery.
-- Support CLI resolution via `version` (CLI floor `>= 1.1.0`): default (the Action's `package.json` version from npm, falling back to `source` only if that exact version is `E404`/`ETARGET` on npm), explicit `<semver>` / dist-tag, `manifest` (strict SemVer recorded in `.everyharness/manifest.json`), and `source` (`npm ci --ignore-scripts && npm run build` from the Action checkout), paired with a SemVer no-downgrade guard against `.everyharness/manifest.json`.
-- Update `.github/workflows/release.yml` so semver tags (`v*.*.*`) publish to npm and stable releases monotonically fast-forward the major `v1` tag under a dedicated concurrency group.
-- Document idiomatic `check` and `commit` workflows, `GITHUB_TOKEN` PR check behavior, and the plain `npx everyharness@1 check` equivalent in `README.md` (and fix the stale "Not yet published to npm" top note).
+- Support `mode: check` (default, read-only CI gate) and `mode: commit` (opt-in regeneration and leased fast-forward push on Linux/macOS runners), plus `drift: overwrite | fail` (`overwrite` default in `mode: commit`; `fail` opt-in for blocking on hand-edited generated files).
+- Support CLI resolution via `version` (CLI floor `>= 1.1.0`): default (the Action's `package.json` version from npm), explicit `<semver>` / range (`^1.1.0`, `~1.1.0`) / dist-tag, `manifest` (strict SemVer recorded in `.everyharness/manifest.json`), and `source` (`npm ci --ignore-scripts && npm run build` from the Action checkout), paired with a SemVer no-downgrade guard against `.everyharness/manifest.json`.
+- Update `.github/workflows/release.yml` so semver tags (`v*.*.*`) publish to npm and stable releases monotonically fast-forward the major `v1` tag under a dedicated concurrency group using `--force-with-lease`.
+- Document idiomatic `check` and `commit` workflows, `GITHUB_TOKEN` PR check behavior, and the plain CLI `--format github` / auto-regeneration recipes in `README.md` (and fix the stale "Not yet published to npm" top note).
 
 ### Non-Goals
 - **Windows runners in v1:** Git-for-Windows `core.autocrlf=true` hash mismatches, dropped `100755` exec bits on `git add`, and `npm.cmd` spawning are out of scope for v1; any repo can run this job on `ubuntu-latest`. `action/run.mjs` exits `1` immediately on `win32` with guidance to use `ubuntu-latest` or `macos-latest`.
@@ -29,7 +29,7 @@ At the same time, supply-chain-conscious maintainers avoid opaque or dependency-
 
 ### Anti-Goals
 - **Zero nested `uses:` sub-actions:** no third-party actions and no nested `actions/setup-node` (runner action preparation fetches nested `uses:` before step `if:` evaluation and breaks strict org SHA-pinning policies).
-- **Never silently clobber hand-edited generated files:** in `mode: commit`, `drift: fail` (default) blocks when pre-generate `validate` reports drift (`exit 3`); `drift: overwrite` is explicit opt-in and still never passes `--force` (never overwrites unowned files such as a hand-authored `package.json`).
+- **Never silently clobber unowned user files:** in `mode: commit`, `drift` defaults to `'overwrite'` (regenerating over manifest-tracked files without passing `--force`), while `drift: fail` opts into aborting (`exit 3`) when pre-generate `validate` reports drift; neither setting ever overwrites unowned files such as a hand-authored `package.json`.
 - **Never sweep unrelated staged or working-tree changes into a bot commit:** `mode: commit` requires an empty git index repo-wide and a clean `<workdir>` before writing, stages only CLI-reported written/pruned paths, and asserts the resulting commit's `diff-tree` path list and `100755` executable modes before pushing.
 - **Never allow manifest claims to delete or overwrite arbitrary repo files:** manifest entries outside `everyharness`'s output namespace (or targeting source paths or symlinks escaping the plugin root) are rejected by `validate` / `generate --check` and ignored by `generate` pruning/conflict adoption.
 - **Never recommend unsafe `pull_request_target` checkouts:** `mode: commit` refuses `pull_request_target` outright.
@@ -67,8 +67,10 @@ At the same time, supply-chain-conscious maintainers avoid opaque or dependency-
     2. Every expected file exists on disk as a non-symlink regular file with matching bytes and (on POSIX) matching executable bit,
     3. `readme.injected` is `false` (no pending `README.md` marker update).
   - Otherwise writes nothing and reports `fresh: false` with categorized stale paths (`missingManifest`, `added`, `modified`, `pruned`, `manifestRepaired`, `readmeOutdated`); CLI prints actionable lines and exits `3`.
-- **Umbrella `everyharness check [--dir <path>]` (`src/check.ts`, wired in `src/cli.ts`):**
+- **Umbrella `everyharness check [--dir <path>] [--format <text|github>]` (`src/check.ts`, wired in `src/cli.ts`):**
   - Runs `validate(dir)`, `bumpCheck(dir)`, and `checkGenerate(dir)` (propagating any `ConfigError` immediately as `exit 1`).
+  - Under `--format text` (default): prints warnings and errors to stderr, `check: clean` to stdout.
+  - Under `--format github`: wraps stderr diagnostic lines in `::stop-commands::<32-hex>` ... `::<32-hex>::`, emits `<= 10` percent-escaped `::error file=...,title=...::...` annotations to stdout (1 per drift file, 1 per version mismatch, at most 1 collapsed `Stale generated files` annotation on `everyharness.yaml` when stale, and 1 per schema error), and formats thrown `ConfigError` as `::error title=Configuration error::...`.
   - Preserves exit-code precedence across all checks: `1` (config/conflict/manifest error) > `3` (drift, release-file version mismatch, or stale generation) > `2` (schema-only error) > `0` (`check: clean`).
   - Existing `validate` and `bump --check` commands keep their exact 1.0 semantics unchanged.
 - **Version bump to `1.1.0`:** update `package.json`, `package-lock.json`, and `TOOL_VERSION` in `src/generate.ts` to `'1.1.0'`.
@@ -82,8 +84,8 @@ At the same time, supply-chain-conscious maintainers avoid opaque or dependency-
   - `runs: { using: 'node24', main: 'action/run.mjs' }`
 - **Inputs** (read via `process.env['INPUT_<UPPER-NAME>']`, keeping hyphens such as `INPUT_WORKING-DIRECTORY`):
   - `mode`: `'check'` (default) | `'commit'`.
-  - `version`: `''` (default) | `'manifest'` | `'source'` | `<npm semver or dist-tag>` (must resolve to `>= 1.1.0`).
-  - `drift`: `'fail'` (default) | `'overwrite'` (only meaningful in `mode: commit`; in `mode: check`, `'overwrite'` is rejected with `exit 1` so users don't misconfigure a check expecting writes).
+  - `version`: `''` (default) | `'manifest'` | `'source'` | `<npm semver, range, or dist-tag>` (must resolve to `>= 1.1.0`).
+  - `drift`: `''` (default; resolves to `'overwrite'` in `mode: commit` and `'fail'` in `mode: check`) | `'overwrite'` | `'fail'` (in `mode: check`, `'overwrite'` is rejected with `exit 1` so users don't misconfigure a check expecting writes).
   - `working-directory`: `'.'` (default) — relative to `$GITHUB_WORKSPACE`, resolved and verified to stay within the repository root.
   - `commit-message`: `'chore: regenerate everyharness files'` (default).
 - **Outputs** (always written to `$GITHUB_OUTPUT` on every exit path once `action/run.mjs` starts):
@@ -100,43 +102,43 @@ At the same time, supply-chain-conscious maintainers avoid opaque or dependency-
 Let `actionRoot` be `resolve(dirname(fileURLToPath(import.meta.url)), '..')` and `actionPkgVersion` be `version` from `${actionRoot}/package.json`.
 
 - **`version: 'source'`**:
-  - Copy `package.json`, `package-lock.json`, `tsconfig.json`, `src/`, `schemas/`, and `checks/` into a fresh `mkdtempSync` directory under `$RUNNER_TEMP` (or `os.tmpdir()`), run `npm ci --ignore-scripts --no-audit --no-fund && npm run build`, and invoke the built `dist/cli.js` via `process.execPath`. Sets `resolved-version` to `source@${actionPkgVersion}`.
+  - Copy `package.json`, `package-lock.json`, `tsconfig.json`, `src/`, `schemas/`, and `checks/` into a fresh `mkdtempSync` directory under `$RUNNER_TEMP` (or `os.tmpdir()`), run `npm ci --ignore-scripts --no-audit --no-fund` with `NODE_ENV=development` (`npm_config_omit=''`, `npm_config_production='false'`) followed by `npm run build`, and invoke the built `dist/cli.js` via `process.execPath`. Sets `resolved-version` to `source@${actionPkgVersion}`.
 - **`version: 'manifest'`**:
   - Read `<workdir>/.everyharness/manifest.json` and require `"tool"` to match strict SemVer `/^everyharness@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/` (rejecting mutable dist-tags like `latest`).
   - If `<ver> < 1.1.0` by SemVer precedence, exit `1` with migration instructions (`npx everyharness@^1.1.0 generate`).
   - Install `everyharness@<ver>` via `npm install --no-save --ignore-scripts --no-audit --no-fund --prefix <temp-prefix> "everyharness@<ver>"`.
 - **`version: ''` (default)**:
-  - Attempt to install `everyharness@${actionPkgVersion}` from npm (no implicit `dist/cli.js` probe; CI tests `version: source` explicitly). Note in docs that default `version` installs the published npm release matching the Action ref's `package.json`; commit-SHA pinners wanting lockfile-verified source builds set `version: source`.
-  - If npm fails *specifically* because `everyharness@${actionPkgVersion}` does not exist on the registry yet (`npm view` / install `E404` or `ETARGET` for top-level `everyharness@${actionPkgVersion}`), emit `::notice::` and fall back to `source`; propagate any other npm failure (5xx, auth, integrity, transitive failure) untouched.
+  - Install `everyharness@${actionPkgVersion}` directly from npm (no implicit `dist/cli.js` probe and no silent fallback to `source`; CI tests `version: source` explicitly). Note in docs that default `version` installs the published npm release matching the Action ref's `package.json`; commit-SHA pinners wanting lockfile-verified source builds set `version: source`.
 - **`version: '<explicit>'`**:
-  - Validate `<explicit>` against `/^[a-zA-Z0-9._-]+$/`, install `everyharness@<explicit>` with `--ignore-scripts`, read the installed `node_modules/everyharness/package.json` version, and reject (`exit 1`) if `< 1.1.0`.
+  - Validate `<explicit>` against `/^[a-zA-Z0-9^~][a-zA-Z0-9._^~-]*$/` (without `..`), install `everyharness@<explicit>` with `--ignore-scripts`, read the installed `node_modules/everyharness/package.json` version, and reject (`exit 1`) if `< 1.1.0`.
 - **SemVer no-downgrade guard (both modes):**
   - After resolving the CLI's actual SemVer `cliVer`: if `<workdir>/.everyharness/manifest.json` exists with a valid SemVer `"tool": "everyharness@<manifestVer>"` and `manifestVer > cliVer` by SemVer precedence (including prerelease rules), exit `1` immediately with `"manifest was generated by everyharness@<manifestVer>, which is newer than resolved CLI <cliVer> — bump the Action/version or regenerate explicitly"`.
 
 ### 4. `mode: check` Execution Flow
 
-1. Invoke `node <cliPath> check --dir <workdir>`.
+1. Invoke `node <cliPath> check --dir <workdir>` (wrapping raw CLI `stdout`/`stderr` passthrough in `::stop-commands::<32-hex>` ... `::<32-hex>::` with `16 MiB` `maxBuffer`).
 2. On `exit 0`: set `changed=false`, `committed=false`, `commit-sha=''`, write a concise clean `$GITHUB_STEP_SUMMARY`, and exit `0`.
 3. On non-zero exit (`1`, `2`, or `3`):
    - Set `changed=true` when drift or stale generation (`exit 3`) was reported, else `'false'`.
-   - Emit **bounded, escaped** `::error` workflow commands (at most 10 annotations per GitHub's step cap, escaping `%`, `\r`, `\n`, and property `:`, `,`—leading with a primary annotation on `everyharness.yaml` naming the exact remediation command `npx everyharness@<cliVer> generate` when stale).
-   - Write full diagnostics and path lists (bounded under 1 MiB) to `$GITHUB_STEP_SUMMARY`, and exit with the CLI's exit code.
+   - Emit **bounded, escaped** `::error` workflow commands (at most 10 annotations per GitHub's step cap, escaping `%`, `\r`, `\n`, and property `:`, `,`—collapsing all `stale:` lines into at most 1 `Stale generated files` annotation on `everyharness.yaml` naming `npx everyharness@<cliVer> generate` so `drift:`, `version:`, and trailing `schema:` errors are never crowded out).
+   - Write non-warning diagnostics first and any `warning:` lines in a collapsed `<details><summary>Warnings (N)</summary>` block below (bounded under 1 MiB) to `$GITHUB_STEP_SUMMARY`, and exit with the CLI's exit code. (Unexpected outer `catch` errors also write a failure Job Summary alongside their `::error` annotation.)
 
 ### 5. `mode: commit` Execution Flow
 
 1. **Event routing & read-only fallbacks:**
    - If `GITHUB_EVENT_NAME === 'pull_request_target'`, exit `1` refusing unsafe execution.
-   - If `GITHUB_EVENT_NAME === 'merge_group'`, or `GITHUB_EVENT_NAME === 'pull_request'` where `event.pull_request?.head?.repo?.full_name !== process.env.GITHUB_REPOSITORY` (fork PR): emit `::notice::Read-only event context; falling back to check mode` and run `mode: check` (`committed=false`).
+   - If `GITHUB_EVENT_NAME === 'merge_group'`, or `GITHUB_EVENT_NAME === 'pull_request'` with missing `GITHUB_EVENT_PATH` or `event.pull_request?.head?.repo?.full_name !== process.env.GITHUB_REPOSITORY` (fork PR): emit `::notice::Read-only event context; falling back to check mode` and run `mode: check` (`committed=false`).
+   - Require `GITHUB_EVENT_NAME` to be one of `'push'`, `'pull_request'`, or `'workflow_dispatch'`, exiting `1` with an actionable error and summary on any other event.
 2. **Attached-branch, event-binding, and clean-tree preconditions (before any write):**
    - Resolve `branch = git symbolic-ref --quiet --short HEAD`. If detached (`exit != 0`), exit `1` explaining `mode: commit` requires an attached branch checkout (recommend triggering `mode: commit` on `push` to writable branches, or passing `ref: ${{ github.head_ref }}` only on same-repo workflows).
-   - **Event branch binding:** on `push`, verify `refs/heads/${branch} === process.env.GITHUB_REF`; on same-repo `pull_request`, verify `branch === process.env.GITHUB_HEAD_REF`. On mismatch, exit `1` naming both branches.
-   - **Clean index & clean `<workdir>` precondition:** verify `git diff --cached --quiet` (nothing pre-staged anywhere in the repository) and `git status --porcelain --untracked-files=all -- <workdir>` is empty. If dirty, exit `1` listing the dirty/staged paths so pre-staged files or mixed `README.md` edits can never ride along into the bot commit.
+   - **Event branch binding:** on `push` or `workflow_dispatch`, verify `refs/heads/${branch} === process.env.GITHUB_REF`; on same-repo `pull_request`, verify `branch === process.env.GITHUB_HEAD_REF`. On mismatch, exit `1` naming both branches.
+   - **Clean index & clean `<workdir>` precondition:** verify `git diff --cached --quiet` (nothing pre-staged anywhere in the repository) and `git --literal-pathspecs status --porcelain --untracked-files=all -- <workdir>` is empty. If dirty, exit `1` listing the dirty/staged paths so pre-staged files or mixed `README.md` edits can never ride along into the bot commit.
    - Record `headSha = git rev-parse HEAD`.
 3. **Pre-generation drift & freshness check:**
    - If `<workdir>/.everyharness/manifest.json` exists:
      - Run `everyharness validate --dir <workdir>`.
      - On `exit 1` (config/manifest error): exit `1`.
-     - On `exit 3` (hand-edit / merge-conflict drift): if `drift === 'fail'`, emit `::error` + summary (mentioning `drift: overwrite` for conflict recovery) and exit `3`; if `drift === 'overwrite'`, emit `::notice::Overwriting drifted generated files (drift: overwrite)` and continue.
+     - On `exit 3` (hand-edit / merge-conflict drift): if `drift === 'fail'`, emit `::error` + summary (mentioning `drift: overwrite` and `npx everyharness@<cliVer> generate [--dir <workdirRel>]`) and exit `3`; if `drift === 'overwrite'` (default in `mode: commit`), emit `::notice::Overwriting drifted generated files (drift: overwrite)` and continue.
      - On `exit 2` (schema error with no drift): continue so regeneration with the current CLI can repair outdated schema output before post-generate validation gates the commit.
      - Run `everyharness generate --check --dir <workdir>` (only when `validate` exited `0`): if `generate --check` exits `0`, also run `everyharness bump --check --dir <workdir>` (propagating `exit 3` if `release.files` disagree), otherwise set `changed=false`, `committed=false`, and exit `0` without touching disk!
 4. **Regenerate and post-verify:**
@@ -146,7 +148,7 @@ Let `actionRoot` be `resolve(dirname(fileURLToPath(import.meta.url)), '..')` and
 5. **Scoped staging, commit verification, and leased push:**
    - Read `newManifest` from `<workdir>/.everyharness/manifest.json`.
    - Compute `allowedCommitPaths` (repo-relative POSIX paths): `.everyharness/manifest.json`, `priorPaths` (filtered to allowed/contained paths that `generate` pruned), `Object.keys(newManifest.files)`, and `README.md` (only if `README.md` content changed during step 4).
-   - Stage exclusively `allowedCommitPaths` (`git add -A -- <allowedCommitPaths>`). If `git diff --cached --quiet` is clean, set `changed=false`, `committed=false`, and exit `0`.
+   - Stage exclusively `allowedCommitPaths` (`git --literal-pathspecs add -A -- <allowedCommitPaths>`). If `git diff --cached --quiet` is clean, set `changed=false`, `committed=false`, and exit `0`.
    - Commit with `GIT_AUTHOR_NAME="github-actions[bot]"`, `GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"` (and matching `GIT_COMMITTER_*`), subject `commit-message`, and a body listing any pruned/deleted files.
    - **Pre-push assertions:** verify `git rev-parse HEAD^` equals `headSha`, every path in `git diff-tree --no-commit-id --name-only -r HEAD` is in `allowedCommitPaths`, and every `executable: true` entry in `newManifest.files` has mode `100755` in `git ls-tree -r HEAD`.
    - **Leased push:** run `git push --force-with-lease=refs/heads/${branch}:${headSha} origin HEAD:refs/heads/${branch}`. (Because `HEAD^ === headSha`, the remote update `headSha -> newSha` is a single-commit fast-forward when the lease holds, while rejecting both concurrent advances and rewound/deleted branches. On push failure—including read-only Dependabot tokens, `persist-credentials: false`, or branch protection—emit an actionable error mentioning branch movement and `actions/checkout` credentials/permissions, and exit `1`.)
@@ -161,7 +163,7 @@ Let `actionRoot` be `resolve(dirname(fileURLToPath(import.meta.url)), '..')` and
   - `if: "!contains(github.ref_name, '-')" ` (stable releases only; prereleases never move `v1`)
   - `permissions: { contents: write }`
   - `concurrency: { group: release-major-tag-${{ github.ref_name && 'v1' }}, cancel-in-progress: false }` (single serialized queue `release-major-tag` across all releases so concurrent tag runs cannot race)
-  - Checks out the repo (`fetch-depth: 0`), verifies `action.yml` exists at `$GITHUB_SHA`, fetches all tags, and advances `v${MAJOR}` to `$GITHUB_SHA` **only if** `refs/tags/v${MAJOR}` does not exist yet OR every existing `v${MAJOR}.*.*` tag pointing at or newer than `v${MAJOR}` has SemVer `<= ${GITHUB_REF_NAME#v}` and `refs/tags/v${MAJOR}` is not pointing at a higher-SemVer release commit (preventing re-runs of older tags from ever moving `v1` backward).
+  - Checks out the repo (`fetch-depth: 0`), verifies `action.yml` exists at `$GITHUB_SHA`, fetches all tags, and compares the newly published version against what `refs/tags/v${MAJOR}` currently points to (`refs/tags/v${MAJOR}:package.json` version and any `v${MAJOR}.*.*` tags pointing at `refs/tags/v${MAJOR}^{commit}`). Advances `v${MAJOR}` to `$GITHUB_SHA` via `--force-with-lease="refs/tags/$MAJOR:$OLD_TAG_REF"` when updating an existing tag (or `git push origin "refs/tags/$MAJOR"` when creating it for the first time) **only if** `refs/tags/v${MAJOR}` does not exist yet or points to SemVer `<= ${GITHUB_REF_NAME#v}` (preventing re-runs of older tags from moving `v1` backward while still allowing promotion when an unpromoted higher tag's npm publish failed).
 
 ### 7. Testing and Documentation
 
