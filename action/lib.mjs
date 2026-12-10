@@ -3,6 +3,7 @@ import {
   appendFileSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -541,6 +542,118 @@ function parseCheckDiagnosticLine(line, workdirRel) {
   return null
 }
 
+function runCliSubcommand(cliPath, args, cwd, env, stdout, stderr) {
+  const res = spawnSync(process.execPath, [cliPath, ...args], {
+    cwd,
+    env,
+    encoding: 'utf8',
+  })
+  if (res.stdout) stdout.write(res.stdout)
+  if (res.stderr) stderr.write(res.stderr)
+  return res
+}
+
+function writeSummaryBlock(summaryPath, heading, status, mode, resolvedVersion, workdirRel, extraLines = []) {
+  const workdirLabel = workdirRel || '.'
+  writeSummary(
+    summaryPath,
+    [
+      heading,
+      '',
+      `- **Status:** ${status}`,
+      `- **Mode:** \`${mode}\``,
+      `- **CLI:** \`${resolvedVersion}\``,
+      `- **Working directory:** \`${workdirLabel}\``,
+      ...extraLines,
+    ].join('\n'),
+  )
+}
+
+function reportCliFailure({
+  exitCode,
+  modeLabel,
+  cliVersion,
+  workdir,
+  workdirRel,
+  rawDiag,
+  outputs,
+  emitError,
+  summaryPath,
+  primaryAnnotation,
+  extraSummaryLines = [],
+}) {
+  outputs.changed = exitCode === 3 ? 'true' : 'false'
+  outputs.committed = 'false'
+  outputs['commit-sha'] = ''
+
+  const lines = rawDiag ? rawDiag.split(/\r?\n/).filter((l) => l.length > 0) : []
+  const errorLines = lines.filter((l) => !l.startsWith('warning: '))
+
+  const regenCmd = workdirRel
+    ? `npx everyharness@${cliVersion} generate --dir ${workdirRel}`
+    : `npx everyharness@${cliVersion} generate`
+
+  if (primaryAnnotation) {
+    emitError(primaryAnnotation)
+  }
+
+  if (exitCode === 1) {
+    if (!primaryAnnotation) {
+      const message = errorLines.join('\n') || `everyharness ${modeLabel} failed with exit code ${exitCode}`
+      const configPath = join(workdir, 'everyharness.yaml')
+      emitError({
+        file: existsSync(configPath) ? repoRelativePath(workdirRel, 'everyharness.yaml') : undefined,
+        title: `everyharness ${modeLabel} failed`,
+        message,
+      })
+    }
+  } else {
+    const parsedDiagnostics = errorLines
+      .map((line) => parseCheckDiagnosticLine(line, workdirRel))
+      .filter(Boolean)
+    const hasStale = errorLines.some((l) => l.startsWith('stale: '))
+
+    if (!primaryAnnotation && hasStale) {
+      emitError({
+        file: repoRelativePath(workdirRel, 'everyharness.yaml'),
+        title: 'Generated files are out of date',
+        message: `Generated files are out of sync. Run \`${regenCmd}\` and commit the updated files.`,
+      })
+    }
+
+    for (const diag of parsedDiagnostics) {
+      emitError(diag)
+    }
+
+    if (!primaryAnnotation && !hasStale && parsedDiagnostics.length === 0) {
+      emitError({
+        file: repoRelativePath(workdirRel, 'everyharness.yaml'),
+        title: `everyharness ${modeLabel} failed`,
+        message: errorLines.join('\n') || `everyharness ${modeLabel} exited with ${exitCode}`,
+      })
+    }
+  }
+
+  const summaryExtra = [...extraSummaryLines]
+  if (exitCode === 3) {
+    summaryExtra.push(`- **Remediation:** Run \`${regenCmd}\``)
+  }
+  if (lines.length > 0) {
+    summaryExtra.push('', '#### Diagnostics', '', ...lines.map((l) => `- \`${l.replace(/`/g, "'")}\``))
+  }
+  writeSummaryBlock(
+    summaryPath,
+    `### everyharness ${modeLabel}`,
+    `Failed (exit ${exitCode})`,
+    modeLabel,
+    outputs['resolved-version'],
+    workdirRel,
+    summaryExtra,
+  )
+
+  return { exitCode, outputs }
+}
+
 /**
  * Executes `everyharness check --dir <workdir>`, emits bounded workflow annotations,
  * and writes `$GITHUB_STEP_SUMMARY`.
@@ -557,34 +670,17 @@ export async function runCheckMode({
   emitError,
   summaryPath,
 }) {
-  const res = spawnSync(process.execPath, [cliPath, 'check', '--dir', workdir], {
-    cwd: workdir,
-    env,
-    encoding: 'utf8',
-  })
-
-  if (res.stdout) stdout.write(res.stdout)
-  if (res.stderr) stderr.write(res.stderr)
-
-  const workdirLabel = workdirRel || '.'
+  const res = runCliSubcommand(cliPath, ['check', '--dir', workdir], workdir, env, stdout, stderr)
 
   if (res.error || res.status === null) {
     const msg = formatCommandFailure('everyharness check failed to execute', res)
     emitError({ file: repoRelativePath(workdirRel, 'everyharness.yaml'), title: 'everyharness check failed', message: msg })
-    writeSummary(
-      summaryPath,
-      [
-        '### everyharness check',
-        '',
-        '- **Status:** Failed',
-        `- **CLI:** \`${outputs['resolved-version']}\``,
-        `- **Working directory:** \`${workdirLabel}\``,
-        '',
-        '```',
-        msg,
-        '```',
-      ].join('\n'),
-    )
+    writeSummaryBlock(summaryPath, '### everyharness check', 'Failed', 'check', outputs['resolved-version'], workdirRel, [
+      '',
+      '```',
+      msg,
+      '```',
+    ])
     outputs.changed = 'false'
     outputs.committed = 'false'
     outputs['commit-sha'] = ''
@@ -595,85 +691,797 @@ export async function runCheckMode({
     outputs.changed = 'false'
     outputs.committed = 'false'
     outputs['commit-sha'] = ''
-    writeSummary(
-      summaryPath,
-      [
-        '### everyharness check',
-        '',
-        '- **Status:** Clean',
-        '- **Mode:** `check`',
-        `- **CLI:** \`${outputs['resolved-version']}\``,
-        `- **Working directory:** \`${workdirLabel}\``,
-      ].join('\n'),
-    )
+    writeSummaryBlock(summaryPath, '### everyharness check', 'Clean', 'check', outputs['resolved-version'], workdirRel)
     return { exitCode: 0, outputs }
   }
 
   const exitCode = res.status === 1 || res.status === 2 || res.status === 3 ? res.status : 1
-  outputs.changed = exitCode === 3 ? 'true' : 'false'
+  return reportCliFailure({
+    exitCode,
+    modeLabel: 'check',
+    cliVersion,
+    workdir,
+    workdirRel,
+    rawDiag: (res.stderr || res.stdout || '').trim(),
+    outputs,
+    emitError,
+    summaryPath,
+  })
+}
+
+const BOT_NAME = 'github-actions[bot]'
+const BOT_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com'
+
+function runGit(args, cwd, env) {
+  return spawnSync('git', args, { cwd, env, encoding: 'utf8' })
+}
+
+function gitOrThrow(args, cwd, env, label) {
+  const res = runGit(args, cwd, env)
+  if (res.error || res.status !== 0) {
+    throw new Error(formatCommandFailure(label, res))
+  }
+  return res.stdout
+}
+
+function pathExistsOrSymlink(targetPath) {
+  try {
+    lstatSync(targetPath)
+    return true
+  } catch (e) {
+    if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return false
+    throw e
+  }
+}
+
+function isSafePluginRelPath(realWorkdir, relPath) {
+  if (
+    typeof relPath !== 'string' ||
+    !relPath ||
+    relPath.startsWith('/') ||
+    relPath.includes('\\') ||
+    relPath.includes('\0')
+  ) {
+    return false
+  }
+  const segments = relPath.split('/')
+  if (segments.some((s) => s === '' || s === '.' || s === '..')) return false
+  const abs = resolve(realWorkdir, relPath)
+  if (!isContainedIn(realWorkdir, abs)) return false
+
+  let cur = realWorkdir
+  for (let i = 0; i < segments.length; i++) {
+    cur = join(cur, segments[i])
+    let st
+    try {
+      st = lstatSync(cur)
+    } catch (e) {
+      if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) break
+      return false
+    }
+    if (i === segments.length - 1 && st.isSymbolicLink()) return false
+    if (st.isSymbolicLink()) {
+      try {
+        if (!isContainedIn(realWorkdir, realpathSync(cur))) return false
+      } catch {
+        return false
+      }
+    }
+  }
+  try {
+    if (existsSync(abs) && !isContainedIn(realWorkdir, realpathSync(abs))) return false
+  } catch {
+    return false
+  }
+  return true
+}
+
+function parsePorcelainZPaths(raw) {
+  const tokens = raw.split('\0')
+  const paths = []
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]
+    if (!tok) continue
+    const status = tok.slice(0, 2)
+    const filePath = tok.slice(3)
+    if (filePath) paths.push(filePath)
+    if (status.includes('R') || status.includes('C')) {
+      i += 1
+    }
+  }
+  return paths
+}
+
+function failCommitStep(summaryPath, outputs, workdirRel, emitError, title, message) {
+  emitError({ title, message })
+  writeSummaryBlock(summaryPath, '### everyharness commit', 'Failed', 'commit', outputs['resolved-version'], workdirRel, [
+    '',
+    '```',
+    message,
+    '```',
+  ])
+  outputs.changed = 'false'
   outputs.committed = 'false'
   outputs['commit-sha'] = ''
+  return { exitCode: 1, outputs }
+}
 
-  const rawDiag = (res.stderr || res.stdout || '').trim()
-  const lines = rawDiag ? rawDiag.split(/\r?\n/).filter((l) => l.length > 0) : []
-  const errorLines = lines.filter((l) => !l.startsWith('warning: '))
+function resolveCommitGitContext({ workdir, workdirRel, eventName, env, outputs, emitError, summaryPath }) {
+  const topRes = runGit(['rev-parse', '--show-toplevel'], workdir, env)
+  if (topRes.error || topRes.status !== 0 || !topRes.stdout.trim()) {
+    return {
+      ok: false,
+      result: failCommitStep(
+        summaryPath,
+        outputs,
+        workdirRel,
+        emitError,
+        'Git repository check failed',
+        formatCommandFailure('Failed to locate git repository root for working-directory', topRes),
+      ),
+    }
+  }
 
-  const regenCmd = workdirRel
-    ? `npx everyharness@${cliVersion} generate --dir ${workdirRel}`
-    : `npx everyharness@${cliVersion} generate`
+  const gitRoot = realpathSync(topRes.stdout.trim())
+  if (!isContainedIn(gitRoot, workdir)) {
+    return {
+      ok: false,
+      result: failCommitStep(
+        summaryPath,
+        outputs,
+        workdirRel,
+        emitError,
+        'Invalid git working-directory',
+        `Working directory "${workdir}" is not contained inside git repository root "${gitRoot}".`,
+      ),
+    }
+  }
 
-  if (exitCode === 1) {
-    const message = errorLines.join('\n') || `everyharness check failed with exit code ${exitCode}`
-    const configPath = join(workdir, 'everyharness.yaml')
-    emitError({
-      file: existsSync(configPath) ? repoRelativePath(workdirRel, 'everyharness.yaml') : undefined,
-      title: 'everyharness check failed',
-      message,
+  const workdirRelToGit = workdir === gitRoot ? '' : relative(gitRoot, workdir).split(sep).join('/')
+  const toGitPath = (pluginRelPath) => (workdirRelToGit ? `${workdirRelToGit}/${pluginRelPath}` : pluginRelPath)
+
+  const branchRes = runGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], gitRoot, env)
+  if (branchRes.error || branchRes.status !== 0 || !branchRes.stdout.trim()) {
+    return {
+      ok: false,
+      result: failCommitStep(
+        summaryPath,
+        outputs,
+        workdirRel,
+        emitError,
+        'Detached HEAD',
+        'mode: commit requires an attached branch checkout (HEAD is detached). Trigger mode: commit on push to writable branches, or pass `ref: ${{ github.head_ref }}` to actions/checkout on same-repo pull_request workflows.',
+      ),
+    }
+  }
+  const branch = branchRes.stdout.trim()
+
+  if (eventName === 'push') {
+    const expectedRef = `refs/heads/${branch}`
+    const actualRef = env.GITHUB_REF ?? ''
+    if (actualRef !== expectedRef) {
+      return {
+        ok: false,
+        result: failCommitStep(
+          summaryPath,
+          outputs,
+          workdirRel,
+          emitError,
+          'Branch mismatch',
+          `Checked out branch "${branch}" (${expectedRef}) does not match GITHUB_REF "${actualRef}".`,
+        ),
+      }
+    }
+  } else if (eventName === 'pull_request') {
+    const actualHeadRef = env.GITHUB_HEAD_REF ?? ''
+    if (actualHeadRef !== branch) {
+      return {
+        ok: false,
+        result: failCommitStep(
+          summaryPath,
+          outputs,
+          workdirRel,
+          emitError,
+          'Branch mismatch',
+          `Checked out branch "${branch}" does not match GITHUB_HEAD_REF "${actualHeadRef}".`,
+        ),
+      }
+    }
+  }
+
+  const cachedRes = runGit(['diff', '--cached', '--quiet'], gitRoot, env)
+  if (cachedRes.error || (cachedRes.status !== 0 && cachedRes.status !== 1)) {
+    return {
+      ok: false,
+      result: failCommitStep(
+        summaryPath,
+        outputs,
+        workdirRel,
+        emitError,
+        'Git index check failed',
+        formatCommandFailure('Failed to inspect staged git index', cachedRes),
+      ),
+    }
+  }
+  if (cachedRes.status === 1) {
+    const stagedRes = runGit(['diff', '--cached', '--name-only', '-z'], gitRoot, env)
+    const stagedPaths = stagedRes.status === 0 ? stagedRes.stdout.split('\0').filter(Boolean) : []
+    return {
+      ok: false,
+      result: failCommitStep(
+        summaryPath,
+        outputs,
+        workdirRel,
+        emitError,
+        'Dirty git index',
+        `Repository has pre-staged changes in the git index before generation${stagedPaths.length ? `: ${stagedPaths.join(', ')}` : ''}. Commit or reset staged changes before running mode: commit.`,
+      ),
+    }
+  }
+
+  const statusPathspec = workdirRelToGit || '.'
+  const statusRes = runGit(
+    ['status', '--porcelain', '--untracked-files=all', '-z', '--', statusPathspec],
+    gitRoot,
+    env,
+  )
+  if (statusRes.error || statusRes.status !== 0) {
+    return {
+      ok: false,
+      result: failCommitStep(
+        summaryPath,
+        outputs,
+        workdirRel,
+        emitError,
+        'Git status check failed',
+        formatCommandFailure(`Failed to inspect git status for ${statusPathspec}`, statusRes),
+      ),
+    }
+  }
+  if (statusRes.stdout.length > 0) {
+    const dirtyPaths = parsePorcelainZPaths(statusRes.stdout)
+    return {
+      ok: false,
+      result: failCommitStep(
+        summaryPath,
+        outputs,
+        workdirRel,
+        emitError,
+        'Dirty working directory',
+        `Working directory "${workdirRel || '.'}" has uncommitted or untracked changes: ${dirtyPaths.join(', ')}. Clean or commit them before running mode: commit.`,
+      ),
+    }
+  }
+
+  const headRes = runGit(['rev-parse', '--verify', 'HEAD'], gitRoot, env)
+  if (headRes.error || headRes.status !== 0 || !headRes.stdout.trim()) {
+    return {
+      ok: false,
+      result: failCommitStep(
+        summaryPath,
+        outputs,
+        workdirRel,
+        emitError,
+        'Git HEAD check failed',
+        formatCommandFailure('Failed to resolve current HEAD commit SHA', headRes),
+      ),
+    }
+  }
+
+  return {
+    ok: true,
+    gitRoot,
+    toGitPath,
+    branch,
+    headSha: headRes.stdout.trim(),
+  }
+}
+
+function runCommitPreGenerateGuard({
+  cliPath,
+  cliVersion,
+  workdir,
+  workdirRel,
+  drift,
+  env,
+  stdout,
+  stderr,
+  outputs,
+  emitError,
+  emitNotice,
+  summaryPath,
+}) {
+  const manifestAbs = join(workdir, MANIFEST_REL_PATH)
+  if (!pathExistsOrSymlink(manifestAbs)) {
+    return { done: false }
+  }
+
+  const valRes = runCliSubcommand(cliPath, ['validate', '--dir', workdir], workdir, env, stdout, stderr)
+  if (valRes.error || valRes.status === null || valRes.status === 1) {
+    const rawDiag =
+      (valRes.stderr || valRes.stdout || '').trim() || formatCommandFailure('everyharness validate failed', valRes)
+    return {
+      done: true,
+      result: reportCliFailure({
+        exitCode: 1,
+        modeLabel: 'commit',
+        cliVersion,
+        workdir,
+        workdirRel,
+        rawDiag,
+        outputs,
+        emitError,
+        summaryPath,
+      }),
+    }
+  }
+
+  if (valRes.status === 3) {
+    if (drift === 'fail') {
+      return {
+        done: true,
+        result: reportCliFailure({
+          exitCode: 3,
+          modeLabel: 'commit',
+          cliVersion,
+          workdir,
+          workdirRel,
+          rawDiag: (valRes.stderr || valRes.stdout || '').trim(),
+          outputs,
+          emitError,
+          summaryPath,
+          primaryAnnotation: {
+            file: repoRelativePath(workdirRel, 'everyharness.yaml'),
+            title: 'Generated file drift detected',
+            message: `Generated files were modified or deleted after last generation. Re-run with \`drift: overwrite\` for conflict recovery (or run \`npx everyharness@${cliVersion} generate\` locally).`,
+          },
+          extraSummaryLines: ['- **Recovery:** Set `drift: overwrite` to regenerate over drifted manifest-tracked files.'],
+        }),
+      }
+    }
+    emitNotice('Overwriting drifted generated files (drift: overwrite)')
+    return { done: false }
+  }
+
+  if (valRes.status === 2) {
+    // Schema-only error with no drift: continue so regeneration with the current CLI
+    // can repair outdated schema output before post-generate `check` gates the commit.
+    return { done: false }
+  }
+
+  if (valRes.status !== 0) {
+    const rawDiag =
+      (valRes.stderr || valRes.stdout || '').trim() || formatCommandFailure('everyharness validate failed', valRes)
+    return {
+      done: true,
+      result: reportCliFailure({
+        exitCode: 1,
+        modeLabel: 'commit',
+        cliVersion,
+        workdir,
+        workdirRel,
+        rawDiag,
+        outputs,
+        emitError,
+        summaryPath,
+      }),
+    }
+  }
+
+  const genCheckRes = runCliSubcommand(cliPath, ['generate', '--check', '--dir', workdir], workdir, env, stdout, stderr)
+  if (genCheckRes.error || genCheckRes.status === null || genCheckRes.status === 1) {
+    const rawDiag =
+      (genCheckRes.stderr || genCheckRes.stdout || '').trim() ||
+      formatCommandFailure('everyharness generate --check failed', genCheckRes)
+    return {
+      done: true,
+      result: reportCliFailure({
+        exitCode: 1,
+        modeLabel: 'commit',
+        cliVersion,
+        workdir,
+        workdirRel,
+        rawDiag,
+        outputs,
+        emitError,
+        summaryPath,
+      }),
+    }
+  }
+
+  if (genCheckRes.status === 0) {
+    const bumpCheckRes = runCliSubcommand(cliPath, ['bump', '--check', '--dir', workdir], workdir, env, stdout, stderr)
+    if (bumpCheckRes.status === 0) {
+      outputs.changed = 'false'
+      outputs.committed = 'false'
+      outputs['commit-sha'] = ''
+      writeSummaryBlock(
+        summaryPath,
+        '### everyharness commit',
+        'Clean (no changes to commit)',
+        'commit',
+        outputs['resolved-version'],
+        workdirRel,
+      )
+      return { done: true, result: { exitCode: 0, outputs } }
+    }
+    if (bumpCheckRes.status === 3) {
+      return {
+        done: true,
+        result: reportCliFailure({
+          exitCode: 3,
+          modeLabel: 'commit',
+          cliVersion,
+          workdir,
+          workdirRel,
+          rawDiag: (bumpCheckRes.stderr || bumpCheckRes.stdout || '').trim(),
+          outputs,
+          emitError,
+          summaryPath,
+          primaryAnnotation: {
+            file: repoRelativePath(workdirRel, 'everyharness.yaml'),
+            title: 'Release version mismatch',
+            message: `Declared release.files versions disagree with everyharness.yaml. Run \`npx everyharness@${cliVersion} bump <version>\` to align release files.`,
+          },
+        }),
+      }
+    }
+    const rawDiag =
+      (bumpCheckRes.stderr || bumpCheckRes.stdout || '').trim() ||
+      formatCommandFailure('everyharness bump --check failed', bumpCheckRes)
+    return {
+      done: true,
+      result: reportCliFailure({
+        exitCode: 1,
+        modeLabel: 'commit',
+        cliVersion,
+        workdir,
+        workdirRel,
+        rawDiag,
+        outputs,
+        emitError,
+        summaryPath,
+      }),
+    }
+  }
+
+  return { done: false }
+}
+
+/**
+ * Executes Spec §5 `mode: commit` flow: event routing, git preconditions,
+ * pre-generation drift/freshness guard, regeneration + post-verification,
+ * scoped staging, pre-push tree assertions, and `--force-with-lease` push.
+ */
+export async function runCommitMode({
+  cliPath,
+  cliVersion,
+  workdir,
+  workdirRel,
+  drift,
+  commitMessage,
+  env,
+  stdout,
+  stderr,
+  outputs,
+  emitError,
+  emitNotice,
+  summaryPath,
+}) {
+  const eventName = (env.GITHUB_EVENT_NAME ?? '').trim()
+
+  if (eventName === 'pull_request_target') {
+    return failCommitStep(
+      summaryPath,
+      outputs,
+      workdirRel,
+      emitError,
+      'Unsafe event context',
+      'mode: commit refuses pull_request_target for security; use mode: check or trigger mode: commit on push.',
+    )
+  }
+
+  if (eventName === 'merge_group') {
+    emitNotice('Read-only event context; falling back to check mode')
+    return await runCheckMode({
+      cliPath,
+      cliVersion,
+      workdir,
+      workdirRel,
+      env,
+      stdout,
+      stderr,
+      outputs,
+      emitError,
+      summaryPath,
     })
-  } else {
-    const parsedDiagnostics = errorLines
-      .map((line) => parseCheckDiagnosticLine(line, workdirRel))
-      .filter(Boolean)
-    const hasStale = errorLines.some((l) => l.startsWith('stale: '))
+  }
 
-    if (hasStale) {
-      emitError({
-        file: repoRelativePath(workdirRel, 'everyharness.yaml'),
-        title: 'Generated files are out of date',
-        message: `Generated files are out of sync. Run \`${regenCmd}\` and commit the updated files.`,
-      })
+  if (eventName === 'pull_request' && env.GITHUB_EVENT_PATH) {
+    let eventData
+    try {
+      eventData = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'))
+    } catch (err) {
+      return failCommitStep(
+        summaryPath,
+        outputs,
+        workdirRel,
+        emitError,
+        'Invalid event payload',
+        `Failed to read GITHUB_EVENT_PATH (${env.GITHUB_EVENT_PATH}): ${err instanceof Error ? err.message : String(err)}`,
+      )
     }
-
-    for (const diag of parsedDiagnostics) {
-      emitError(diag)
-    }
-
-    if (!hasStale && parsedDiagnostics.length === 0) {
-      emitError({
-        file: repoRelativePath(workdirRel, 'everyharness.yaml'),
-        title: 'everyharness check failed',
-        message: errorLines.join('\n') || `everyharness check exited with ${exitCode}`,
+    const headRepo = eventData?.pull_request?.head?.repo?.full_name
+    if (!headRepo || !env.GITHUB_REPOSITORY || headRepo !== env.GITHUB_REPOSITORY) {
+      emitNotice('Read-only event context; falling back to check mode')
+      return await runCheckMode({
+        cliPath,
+        cliVersion,
+        workdir,
+        workdirRel,
+        env,
+        stdout,
+        stderr,
+        outputs,
+        emitError,
+        summaryPath,
       })
     }
   }
 
-  const summaryLines = [
-    '### everyharness check',
-    '',
-    `- **Status:** Failed (exit ${exitCode})`,
-    '- **Mode:** `check`',
-    `- **CLI:** \`${outputs['resolved-version']}\``,
-    `- **Working directory:** \`${workdirLabel}\``,
+  const gitCtx = resolveCommitGitContext({
+    workdir,
+    workdirRel,
+    eventName,
+    env,
+    outputs,
+    emitError,
+    summaryPath,
+  })
+  if (!gitCtx.ok) {
+    return gitCtx.result
+  }
+  const { gitRoot, toGitPath, branch, headSha } = gitCtx
+
+  const preGuard = runCommitPreGenerateGuard({
+    cliPath,
+    cliVersion,
+    workdir,
+    workdirRel,
+    drift,
+    env,
+    stdout,
+    stderr,
+    outputs,
+    emitError,
+    emitNotice,
+    summaryPath,
+  })
+  if (preGuard.done) {
+    return preGuard.result
+  }
+
+  // Capture prior manifest paths & pre-generate README content before running `generate`
+  const manifestAbs = join(workdir, MANIFEST_REL_PATH)
+  const priorPaths = []
+  const priorExisted = new Set()
+  if (existsSync(manifestAbs)) {
+    const priorJson = JSON.parse(readFileSync(manifestAbs, 'utf8'))
+    if (priorJson && typeof priorJson.files === 'object' && priorJson.files !== null && !Array.isArray(priorJson.files)) {
+      for (const rel of Object.keys(priorJson.files)) {
+        if (isSafePluginRelPath(workdir, rel)) {
+          priorPaths.push(rel)
+          if (pathExistsOrSymlink(join(workdir, rel))) {
+            priorExisted.add(rel)
+          }
+        }
+      }
+    }
+  }
+
+  const readmeAbs = join(workdir, 'README.md')
+  const readmeExistedBefore = pathExistsOrSymlink(readmeAbs) && !lstatSync(readmeAbs).isSymbolicLink()
+  const readmeBefore = readmeExistedBefore ? readFileSync(readmeAbs, 'utf8') : null
+
+  const genRes = runCliSubcommand(cliPath, ['generate', '--dir', workdir], workdir, env, stdout, stderr)
+  if (genRes.error || genRes.status !== 0) {
+    const rawDiag =
+      (genRes.stderr || genRes.stdout || '').trim() || formatCommandFailure('everyharness generate failed', genRes)
+    return reportCliFailure({
+      exitCode: 1,
+      modeLabel: 'commit',
+      cliVersion,
+      workdir,
+      workdirRel,
+      rawDiag,
+      outputs,
+      emitError,
+      summaryPath,
+    })
+  }
+
+  const postCheckRes = runCliSubcommand(cliPath, ['check', '--dir', workdir], workdir, env, stdout, stderr)
+  if (postCheckRes.error || postCheckRes.status !== 0) {
+    const code = postCheckRes.status === 2 || postCheckRes.status === 3 ? postCheckRes.status : 1
+    const rawDiag =
+      (postCheckRes.stderr || postCheckRes.stdout || '').trim() ||
+      formatCommandFailure('everyharness check failed after generate', postCheckRes)
+    return reportCliFailure({
+      exitCode: code,
+      modeLabel: 'commit',
+      cliVersion,
+      workdir,
+      workdirRel,
+      rawDiag,
+      outputs,
+      emitError,
+      summaryPath,
+    })
+  }
+
+  if (!pathExistsOrSymlink(manifestAbs) || lstatSync(manifestAbs).isSymbolicLink()) {
+    throw new Error(`Expected non-symlink manifest at ${manifestAbs} after generate`)
+  }
+  const newManifest = JSON.parse(readFileSync(manifestAbs, 'utf8'))
+  if (
+    !newManifest ||
+    typeof newManifest.files !== 'object' ||
+    newManifest.files === null ||
+    Array.isArray(newManifest.files)
+  ) {
+    throw new Error(`Invalid manifest JSON at ${manifestAbs} after generate`)
+  }
+
+  const newManifestPaths = Object.keys(newManifest.files)
+  for (const rel of newManifestPaths) {
+    if (!isSafePluginRelPath(workdir, rel)) {
+      throw new Error(`Generated manifest contains unsafe path: ${rel}`)
+    }
+  }
+
+  const prunedRelPaths = priorPaths
+    .filter(
+      (rel) =>
+        !Object.prototype.hasOwnProperty.call(newManifest.files, rel) &&
+        priorExisted.has(rel) &&
+        !pathExistsOrSymlink(join(workdir, rel)),
+    )
+    .sort()
+
+  const readmeAfter =
+    pathExistsOrSymlink(readmeAbs) && !lstatSync(readmeAbs).isSymbolicLink()
+      ? readFileSync(readmeAbs, 'utf8')
+      : null
+  const readmeChanged = readmeAfter !== null && readmeAfter !== readmeBefore
+
+  const allowedSet = new Set()
+  allowedSet.add(toGitPath('.everyharness/manifest.json'))
+  for (const rel of prunedRelPaths) allowedSet.add(toGitPath(rel))
+  for (const rel of newManifestPaths) allowedSet.add(toGitPath(rel))
+  if (readmeChanged) allowedSet.add(toGitPath('README.md'))
+  const allowedCommitPaths = [...allowedSet].sort()
+
+  gitOrThrow(['add', '-A', '--', ...allowedCommitPaths], gitRoot, env, 'git add failed')
+
+  const stagedCheck = runGit(['diff', '--cached', '--quiet'], gitRoot, env)
+  if (stagedCheck.error || (stagedCheck.status !== 0 && stagedCheck.status !== 1)) {
+    throw new Error(formatCommandFailure('Failed to check staged changes after git add', stagedCheck))
+  }
+  if (stagedCheck.status === 0) {
+    outputs.changed = 'false'
+    outputs.committed = 'false'
+    outputs['commit-sha'] = ''
+    writeSummaryBlock(
+      summaryPath,
+      '### everyharness commit',
+      'Clean (no changes to commit)',
+      'commit',
+      outputs['resolved-version'],
+      workdirRel,
+    )
+    return { exitCode: 0, outputs }
+  }
+
+  outputs.changed = 'true'
+
+  const prunedGitPaths = prunedRelPaths.map((rel) => toGitPath(rel))
+  const commitArgs = ['commit', '-m', commitMessage]
+  if (prunedGitPaths.length > 0) {
+    commitArgs.push('-m', `Pruned stale files:\n${prunedGitPaths.map((p) => `- ${p}`).join('\n')}`)
+  }
+  const botEnv = {
+    ...env,
+    GIT_AUTHOR_NAME: BOT_NAME,
+    GIT_AUTHOR_EMAIL: BOT_EMAIL,
+    GIT_COMMITTER_NAME: BOT_NAME,
+    GIT_COMMITTER_EMAIL: BOT_EMAIL,
+  }
+  gitOrThrow(commitArgs, gitRoot, botEnv, 'git commit failed')
+
+  // Pre-push assertions
+  const parentSha = gitOrThrow(['rev-parse', '--verify', 'HEAD^'], gitRoot, env, 'git rev-parse HEAD^ failed').trim()
+  if (parentSha !== headSha) {
+    throw new Error(`Pre-push assertion failed: HEAD^ (${parentSha}) does not match expected headSha (${headSha}).`)
+  }
+
+  const diffTreeOut = gitOrThrow(
+    ['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', 'HEAD'],
+    gitRoot,
+    env,
+    'git diff-tree HEAD failed',
+  )
+  const committedFiles = diffTreeOut.split('\0').filter(Boolean)
+  const unexpectedPaths = committedFiles.filter((p) => !allowedSet.has(p))
+  if (unexpectedPaths.length > 0) {
+    throw new Error(`Pre-push assertion failed: commit includes unexpected path(s): ${unexpectedPaths.join(', ')}`)
+  }
+
+  const lsTreeOut = gitOrThrow(['ls-tree', '-r', '-z', 'HEAD'], gitRoot, env, 'git ls-tree HEAD failed')
+  const treeModes = new Map()
+  for (const rec of lsTreeOut.split('\0')) {
+    if (!rec) continue
+    const tabIdx = rec.indexOf('\t')
+    if (tabIdx === -1) continue
+    const mode = rec.slice(0, tabIdx).split(' ')[0]
+    const gitPath = rec.slice(tabIdx + 1)
+    treeModes.set(gitPath, mode)
+  }
+  for (const [rel, entry] of Object.entries(newManifest.files)) {
+    if (entry?.executable === true) {
+      const expectedGitPath = toGitPath(rel)
+      const actualMode = treeModes.get(expectedGitPath)
+      if (actualMode !== '100755') {
+        throw new Error(
+          `Pre-push assertion failed: executable file "${expectedGitPath}" has git tree mode ${actualMode ?? 'missing'} instead of 100755`,
+        )
+      }
+    }
+  }
+
+  const pushRes = runGit(
+    ['push', `--force-with-lease=refs/heads/${branch}:${headSha}`, 'origin', `HEAD:refs/heads/${branch}`],
+    gitRoot,
+    env,
+  )
+  if (pushRes.stdout) stdout.write(pushRes.stdout)
+  if (pushRes.stderr) stderr.write(pushRes.stderr)
+  if (pushRes.error || pushRes.status !== 0) {
+    const detail = formatCommandFailure('git push --force-with-lease failed', pushRes)
+    const msg = `${detail}. This can happen due to concurrent branch updates on the remote, branch protection rules, or missing actions/checkout write credentials/permissions (e.g. contents: write or PAT/App token).`
+    emitError({ title: 'Git push failed', message: msg })
+    writeSummaryBlock(summaryPath, '### everyharness commit', 'Push failed', 'commit', outputs['resolved-version'], workdirRel, [
+      '',
+      '```',
+      msg,
+      '```',
+    ])
+    outputs.committed = 'false'
+    outputs['commit-sha'] = ''
+    return { exitCode: 1, outputs }
+  }
+
+  const newSha = gitOrThrow(['rev-parse', '--verify', 'HEAD'], gitRoot, env, 'git rev-parse HEAD failed').trim()
+  outputs.changed = 'true'
+  outputs.committed = 'true'
+  outputs['commit-sha'] = newSha
+  const summaryExtra = [
+    `- **Branch:** \`${branch}\``,
+    `- **Commit:** \`${newSha}\``,
+    `- **Files committed:** ${committedFiles.length}`,
   ]
-  if (exitCode === 3) {
-    summaryLines.push(`- **Remediation:** Run \`${regenCmd}\``)
+  if (prunedGitPaths.length > 0) {
+    summaryExtra.push('', '#### Pruned stale files', '', ...prunedGitPaths.map((p) => `- \`${p}\``))
   }
-  if (lines.length > 0) {
-    summaryLines.push('', '#### Diagnostics', '', ...lines.map((l) => `- \`${l.replace(/`/g, "'")}\``))
-  }
-  writeSummary(summaryPath, summaryLines.join('\n'))
-
-  return { exitCode, outputs }
+  writeSummaryBlock(
+    summaryPath,
+    '### everyharness commit',
+    'Committed and pushed',
+    'commit',
+    outputs['resolved-version'],
+    workdirRel,
+    summaryExtra,
+  )
+  return { exitCode: 0, outputs }
 }
 
 /**
@@ -745,9 +1553,18 @@ export async function runAction(opts = {}) {
       return { exitCode: 1, outputs }
     }
 
+    if (mode === 'commit' && (env.GITHUB_EVENT_NAME ?? '').trim() === 'pull_request_target') {
+      emitError({
+        title: 'Unsafe event context',
+        message:
+          'mode: commit refuses pull_request_target for security; use mode: check or trigger mode: commit on push.',
+      })
+      return { exitCode: 1, outputs }
+    }
+
     const versionInput = (env.INPUT_VERSION ?? '').trim()
     const workingDirInput = (env['INPUT_WORKING-DIRECTORY'] ?? '').trim() || '.'
-    const _commitMessage = (env['INPUT_COMMIT-MESSAGE'] ?? '').trim() || 'chore: regenerate everyharness files'
+    const commitMessage = (env['INPUT_COMMIT-MESSAGE'] ?? '').trim() || 'chore: regenerate everyharness files'
 
     if (workingDirInput.includes('\0') || isAbsolute(workingDirInput)) {
       emitError({
@@ -814,7 +1631,21 @@ export async function runAction(opts = {}) {
     }
 
     if (mode === 'commit') {
-      throw new Error('mode: commit is not implemented yet')
+      return await runCommitMode({
+        cliPath: resolved.cliPath,
+        cliVersion: resolved.cliVersion,
+        workdir: realWorkdir,
+        workdirRel,
+        drift,
+        commitMessage,
+        env,
+        stdout,
+        stderr,
+        outputs,
+        emitError,
+        emitNotice,
+        summaryPath: env.GITHUB_STEP_SUMMARY,
+      })
     }
 
     return { exitCode: 1, outputs }

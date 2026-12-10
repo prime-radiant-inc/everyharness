@@ -1009,3 +1009,1081 @@ describe('mode: check end-to-end execution', () => {
     expect(out).not.toContain('README.md install section,')
   })
 })
+
+function runGit(args: string[], cwd: string, extraEnv?: Record<string, string>): string {
+  const res = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: '0',
+      ...extraEnv,
+    },
+  })
+  if (res.error || res.status !== 0) {
+    throw new Error(
+      `git ${args.join(' ')} failed (status ${res.status}): ${res.error?.message ?? ''}\n${res.stderr}\n${res.stdout}`,
+    )
+  }
+  return res.stdout
+}
+
+function gitCommitAsTestUser(cwd: string, message: string): string {
+  runGit(
+    ['-c', 'user.name=Test Author', '-c', 'user.email=test@example.com', 'commit', '-m', message],
+    cwd,
+  )
+  return runGit(['rev-parse', 'HEAD'], cwd).trim()
+}
+
+interface BareGitFixture {
+  bareDir: string
+  workspace: string
+  workdir: string
+  branch: string
+  initialSha: string
+}
+
+function createGitPluginWithBareRemote(opts: {
+  branch?: string
+  subDir?: string
+  generateInitial?: boolean
+  mutateBeforeGenerate?: (workdir: string) => void
+  extraRepoFiles?: Record<string, string>
+} = {}): BareGitFixture {
+  const branch = opts.branch ?? 'feat/x'
+  const root = makeTempDir('eh-git-fixture-')
+  const bareDir = join(root, 'remote.git')
+  const workspace = join(root, 'workspace')
+
+  runGit(['init', '--bare', bareDir], root)
+  runGit(['--git-dir', bareDir, 'symbolic-ref', 'HEAD', `refs/heads/${branch}`], root)
+
+  mkdirSync(workspace, { recursive: true })
+  runGit(['init', '-b', branch, workspace], workspace)
+  runGit(['remote', 'add', 'origin', bareDir], workspace)
+
+  const workdir = opts.subDir ? join(workspace, opts.subDir) : workspace
+  mkdirSync(workdir, { recursive: true })
+  cpSync(join(REPO_ROOT, 'fixtures', 'kitchen-sink'), workdir, { recursive: true })
+  if (opts.mutateBeforeGenerate) {
+    opts.mutateBeforeGenerate(workdir)
+  }
+  if (opts.generateInitial !== false) {
+    generate(workdir)
+  }
+  if (opts.extraRepoFiles) {
+    for (const [rel, content] of Object.entries(opts.extraRepoFiles)) {
+      const abs = join(workspace, rel)
+      mkdirSync(join(abs, '..'), { recursive: true })
+      writeFileSync(abs, content, 'utf8')
+    }
+  }
+
+  runGit(['add', '-A'], workspace)
+  const initialSha = gitCommitAsTestUser(workspace, 'initial commit')
+  runGit(['push', '-u', 'origin', branch], workspace)
+
+  return { bareDir, workspace, workdir, branch, initialSha }
+}
+
+function writeEventPayload(tempDir: string, payload: unknown): string {
+  const p = join(tempDir, 'event.json')
+  writeFileSync(p, JSON.stringify(payload), 'utf8')
+  return p
+}
+
+describe('mode: commit end-to-end execution with bare git remotes', () => {
+  it('regenerates stale config, commits as github-actions[bot], pushes to bare remote, and is idempotent on second run', async () => {
+    const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+    const yamlPath = join(fixture.workdir, 'everyharness.yaml')
+    writeFileSync(
+      yamlPath,
+      readFileSync(yamlPath, 'utf8').replace(
+        'description: Fixture plugin exercising every component type',
+        'description: Updated plugin description',
+      ),
+    )
+    runGit(['add', 'everyharness.yaml'], fixture.workspace)
+    const beforeRunSha = gitCommitAsTestUser(fixture.workspace, 'edit everyharness.yaml')
+    runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-commit-happy-')
+    const outFile1 = join(tempRoot, 'out-1.txt')
+    const summaryFile1 = join(tempRoot, 'summary-1.md')
+    const streams1 = makeMemoryStreams()
+
+    const res1 = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams1.stdout,
+      stderr: streams1.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFile1,
+        GITHUB_STEP_SUMMARY: summaryFile1,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REF: 'refs/heads/feat/x',
+        INPUT_MODE: 'commit',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(res1.exitCode).toBe(0)
+    expect(res1.outputs.changed).toBe('true')
+    expect(res1.outputs.committed).toBe('true')
+    expect(res1.outputs['commit-sha']).toMatch(/^[0-9a-f]{40}$/)
+    expect(res1.outputs['resolved-version']).toBe('source@1.1.0')
+    expect(parseGithubOutputs(outFile1)).toEqual(res1.outputs)
+
+    const remoteSha = runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()
+    expect(remoteSha).toBe(res1.outputs['commit-sha'])
+    expect(remoteSha).not.toBe(beforeRunSha)
+    expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', `${remoteSha}^`], fixture.workspace).trim()).toBe(
+      beforeRunSha,
+    )
+
+    const authorInfo = runGit(
+      ['--git-dir', fixture.bareDir, 'log', '-1', '--format=%an <%ae>|%cn <%ce>|%s', remoteSha],
+      fixture.workspace,
+    ).trim()
+    expect(authorInfo).toBe(
+      'github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>|github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>|chore: regenerate everyharness files',
+    )
+    expect(readFileSync(summaryFile1, 'utf8')).toContain(remoteSha)
+
+    // Immediate second run on the resulting checkout must be a no-op
+    const outFile2 = join(tempRoot, 'out-2.txt')
+    const summaryFile2 = join(tempRoot, 'summary-2.md')
+    const streams2 = makeMemoryStreams()
+    const res2 = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams2.stdout,
+      stderr: streams2.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFile2,
+        GITHUB_STEP_SUMMARY: summaryFile2,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REF: 'refs/heads/feat/x',
+        INPUT_MODE: 'commit',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(res2.exitCode).toBe(0)
+    expect(res2.outputs).toEqual({
+      changed: 'false',
+      committed: 'false',
+      'commit-sha': '',
+      'resolved-version': 'source@1.1.0',
+    })
+    expect(parseGithubOutputs(outFile2)).toEqual(res2.outputs)
+    expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
+      remoteSha,
+    )
+  })
+
+  it('prunes stale files on remote and lists pruned paths in commit message body and summary', async () => {
+    const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+    const yamlPath = join(fixture.workdir, 'everyharness.yaml')
+    writeFileSync(
+      yamlPath,
+      readFileSync(yamlPath, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'),
+    )
+    runGit(['add', 'everyharness.yaml'], fixture.workspace)
+    gitCommitAsTestUser(fixture.workspace, 'exclude gemini')
+    runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-commit-prune-')
+    const outFile = join(tempRoot, 'out.txt')
+    const summaryFile = join(tempRoot, 'summary.md')
+    const streams = makeMemoryStreams()
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_STEP_SUMMARY: summaryFile,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REF: 'refs/heads/feat/x',
+        INPUT_MODE: 'commit',
+        INPUT_VERSION: 'source',
+        'INPUT_COMMIT-MESSAGE': 'chore: sync plugin outputs',
+      },
+    })
+
+    expect(res.exitCode).toBe(0)
+    expect(res.outputs.committed).toBe('true')
+
+    const remoteSha = res.outputs['commit-sha']
+    const treeFiles = runGit(
+      ['--git-dir', fixture.bareDir, 'ls-tree', '-r', '--name-only', remoteSha],
+      fixture.workspace,
+    )
+      .trim()
+      .split('\n')
+
+    for (const pruned of ['GEMINI.md', 'gemini-extension.json', 'docs/install/gemini.md', 'commands/ks-hello.toml']) {
+      expect(treeFiles).not.toContain(pruned)
+    }
+
+    const commitMsg = runGit(['--git-dir', fixture.bareDir, 'log', '-1', '--format=%B', remoteSha], fixture.workspace)
+    expect(commitMsg).toContain('chore: sync plugin outputs')
+    expect(commitMsg).toContain('Pruned stale files:')
+    for (const pruned of ['GEMINI.md', 'gemini-extension.json', 'docs/install/gemini.md', 'commands/ks-hello.toml']) {
+      expect(commitMsg).toContain(pruned)
+    }
+
+    const summary = readFileSync(summaryFile, 'utf8')
+    expect(summary).toContain('GEMINI.md')
+    expect(summary).toContain('commands/ks-hello.toml')
+
+    // README install matrix should also have been updated on remote
+    const remoteReadme = runGit(
+      ['--git-dir', fixture.bareDir, 'show', `${remoteSha}:README.md`],
+      fixture.workspace,
+    )
+    expect(remoteReadme).not.toContain('Gemini CLI')
+  })
+
+  it('normalizes monorepo paths relative to git root, checks 100755 modes, and ignores sibling untracked files (Review Focus #1 & #2)', async () => {
+    const fixture = createGitPluginWithBareRemote({
+      branch: 'feat/x',
+      subDir: 'packages/my-plugin',
+      extraRepoFiles: { 'packages/other/notes.txt': 'keep me\n' },
+    })
+
+    const yamlPath = join(fixture.workdir, 'everyharness.yaml')
+    writeFileSync(
+      yamlPath,
+      readFileSync(yamlPath, 'utf8').replace(
+        'description: Fixture plugin exercising every component type',
+        'description: Monorepo updated description',
+      ),
+    )
+    runGit(['add', 'packages/my-plugin/everyharness.yaml'], fixture.workspace)
+    gitCommitAsTestUser(fixture.workspace, 'edit monorepo plugin yaml')
+    runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+    // Untracked sibling file outside <workdir>
+    const siblingLog = join(fixture.workspace, 'packages', 'other', 'build.log')
+    writeFileSync(siblingLog, 'build log line\n', 'utf8')
+
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-commit-mono-')
+    const outFile = join(tempRoot, 'out.txt')
+    const streams = makeMemoryStreams()
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REF: 'refs/heads/feat/x',
+        INPUT_MODE: 'commit',
+        INPUT_VERSION: 'source',
+        'INPUT_WORKING-DIRECTORY': './packages/my-plugin/',
+      },
+    })
+
+    expect(res.exitCode).toBe(0)
+    expect(res.outputs.changed).toBe('true')
+    expect(res.outputs.committed).toBe('true')
+
+    const sha = res.outputs['commit-sha']
+    const changedPaths = runGit(
+      ['--git-dir', fixture.bareDir, 'diff-tree', '--no-commit-id', '--name-only', '-r', sha],
+      fixture.workspace,
+    )
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+
+    expect(changedPaths.length).toBeGreaterThan(0)
+    for (const p of changedPaths) {
+      expect(p.startsWith('packages/my-plugin/')).toBe(true)
+    }
+    expect(changedPaths).not.toContain('packages/other/build.log')
+
+    const lsTree = runGit(['--git-dir', fixture.bareDir, 'ls-tree', '-r', sha], fixture.workspace)
+      .trim()
+      .split('\n')
+    const modeMap = new Map<string, string>()
+    for (const line of lsTree) {
+      const [meta, path] = line.split('\t')
+      modeMap.set(path, meta.split(' ')[0])
+    }
+    expect(modeMap.get('packages/my-plugin/hooks/everyharness/session-start')).toBe('100755')
+    expect(modeMap.get('packages/my-plugin/hooks/everyharness/run-hook.cmd')).toBe('100755')
+    expect(modeMap.has('packages/other/build.log')).toBe(false)
+
+    expect(existsSync(siblingLog)).toBe(true)
+    expect(runGit(['status', '--porcelain', '--', 'packages/other/build.log'], fixture.workspace).trim()).toBe(
+      '?? packages/other/build.log',
+    )
+  })
+
+  it('rejects pre-staged index anywhere in repo before writing', async () => {
+    const fixture = createGitPluginWithBareRemote({ branch: 'feat/x', subDir: 'packages/my-plugin' })
+    const yamlPath = join(fixture.workdir, 'everyharness.yaml')
+    writeFileSync(
+      yamlPath,
+      readFileSync(yamlPath, 'utf8').replace(
+        'description: Fixture plugin exercising every component type',
+        'description: Stale',
+      ),
+    )
+    runGit(['add', 'packages/my-plugin/everyharness.yaml'], fixture.workspace)
+    const headBefore = gitCommitAsTestUser(fixture.workspace, 'edit yaml')
+    runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+    writeFileSync(join(fixture.workspace, 'unrelated.txt'), 'staged stray\n')
+    runGit(['add', 'unrelated.txt'], fixture.workspace)
+
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-staged-')
+    const outFile = join(tempRoot, 'out.txt')
+    const streams = makeMemoryStreams()
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REF: 'refs/heads/feat/x',
+        INPUT_MODE: 'commit',
+        INPUT_VERSION: 'source',
+        'INPUT_WORKING-DIRECTORY': 'packages/my-plugin',
+      },
+    })
+
+    expect(res.exitCode).toBe(1)
+    expect(res.outputs.committed).toBe('false')
+    expect(res.outputs['commit-sha']).toBe('')
+    expect(streams.getStdout()).toContain('::error')
+    expect(streams.getStdout()).toContain('unrelated.txt')
+    expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
+      headBefore,
+    )
+  })
+
+  it('rejects untracked and modified files inside workdir before writing', async () => {
+    // Untracked file inside <workdir>
+    {
+      const fixture = createGitPluginWithBareRemote({ branch: 'feat/x', subDir: 'packages/my-plugin' })
+      writeFileSync(join(fixture.workdir, 'stray.txt'), 'untracked inside workdir\n')
+
+      const npm = createOfflineNpmShim()
+      const tempRoot = makeTempDir('eh-dirty-workdir-')
+      const outFile = join(tempRoot, 'out.txt')
+      const streams = makeMemoryStreams()
+
+      const res = await runAction({
+        platform: 'linux',
+        actionRoot: REPO_ROOT,
+        stdout: streams.stdout,
+        stderr: streams.stderr,
+        env: {
+          PATH: `${npm.binDir}:${process.env.PATH}`,
+          RUNNER_TEMP: tempRoot,
+          GITHUB_WORKSPACE: fixture.workspace,
+          GITHUB_OUTPUT: outFile,
+          GITHUB_EVENT_NAME: 'push',
+          GITHUB_REF: 'refs/heads/feat/x',
+          INPUT_MODE: 'commit',
+          INPUT_VERSION: 'source',
+          'INPUT_WORKING-DIRECTORY': 'packages/my-plugin',
+        },
+      })
+
+      expect(res.exitCode).toBe(1)
+      expect(res.outputs.committed).toBe('false')
+      expect(streams.getStdout()).toContain('::error')
+      expect(streams.getStdout()).toContain('stray.txt')
+    }
+
+    // Tracked modified file inside <workdir> (e.g. dirty README.md)
+    {
+      const fixture = createGitPluginWithBareRemote({ branch: 'feat/x', subDir: 'packages/my-plugin' })
+      writeFileSync(join(fixture.workdir, 'README.md'), '# dirty readme edit\n')
+
+      const npm = createOfflineNpmShim()
+      const tempRoot = makeTempDir('eh-dirty-readme-')
+      const outFile = join(tempRoot, 'out.txt')
+      const streams = makeMemoryStreams()
+
+      const res = await runAction({
+        platform: 'linux',
+        actionRoot: REPO_ROOT,
+        stdout: streams.stdout,
+        stderr: streams.stderr,
+        env: {
+          PATH: `${npm.binDir}:${process.env.PATH}`,
+          RUNNER_TEMP: tempRoot,
+          GITHUB_WORKSPACE: fixture.workspace,
+          GITHUB_OUTPUT: outFile,
+          GITHUB_EVENT_NAME: 'push',
+          GITHUB_REF: 'refs/heads/feat/x',
+          INPUT_MODE: 'commit',
+          INPUT_VERSION: 'source',
+          'INPUT_WORKING-DIRECTORY': 'packages/my-plugin',
+        },
+      })
+
+      expect(res.exitCode).toBe(1)
+      expect(res.outputs.committed).toBe('false')
+      expect(streams.getStdout()).toContain('::error')
+      expect(streams.getStdout()).toContain('README.md')
+    }
+  })
+
+  it('refuses pull_request_target in mode: commit', async () => {
+    const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-prt-')
+    const outFile = join(tempRoot, 'out.txt')
+    const streams = makeMemoryStreams()
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_EVENT_NAME: 'pull_request_target',
+        INPUT_MODE: 'commit',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(res.exitCode).toBe(1)
+    expect(res.outputs.committed).toBe('false')
+    expect(streams.getStdout()).toContain('::error')
+    expect(streams.getStdout()).toContain('pull_request_target')
+    expect(npm.readCalls()).toEqual([])
+  })
+
+  it('falls back to check mode on fork pull_request and merge_group', async () => {
+    for (const evt of ['fork_pr', 'merge_group'] as const) {
+      const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+      const yamlPath = join(fixture.workdir, 'everyharness.yaml')
+      writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'))
+      runGit(['add', 'everyharness.yaml'], fixture.workspace)
+      const headBefore = gitCommitAsTestUser(fixture.workspace, 'stale config')
+      runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+      const npm = createOfflineNpmShim()
+      const tempRoot = makeTempDir(`eh-${evt}-`)
+      const outFile = join(tempRoot, 'out.txt')
+      const streams = makeMemoryStreams()
+      const eventPath = writeEventPayload(tempRoot, {
+        pull_request: { head: { repo: { full_name: 'fork-user/repo' } } },
+      })
+
+      const res = await runAction({
+        platform: 'linux',
+        actionRoot: REPO_ROOT,
+        stdout: streams.stdout,
+        stderr: streams.stderr,
+        env: {
+          PATH: `${npm.binDir}:${process.env.PATH}`,
+          RUNNER_TEMP: tempRoot,
+          GITHUB_WORKSPACE: fixture.workspace,
+          GITHUB_OUTPUT: outFile,
+          GITHUB_EVENT_NAME: evt === 'fork_pr' ? 'pull_request' : 'merge_group',
+          GITHUB_REPOSITORY: 'owner/repo',
+          GITHUB_HEAD_REF: 'feat/x',
+          ...(evt === 'fork_pr' ? { GITHUB_EVENT_PATH: eventPath } : {}),
+          INPUT_MODE: 'commit',
+          INPUT_VERSION: 'source',
+        },
+      })
+
+      expect(res.exitCode, evt).toBe(3)
+      expect(res.outputs.changed, evt).toBe('true')
+      expect(res.outputs.committed, evt).toBe('false')
+      expect(res.outputs['commit-sha'], evt).toBe('')
+      expect(streams.getStdout(), evt).toContain('::notice::')
+      expect(existsSync(join(fixture.workdir, 'GEMINI.md')), evt).toBe(true)
+      expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
+        headBefore,
+      )
+    }
+  })
+
+  it('commits and pushes on same-repo pull_request', async () => {
+    const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+    const yamlPath = join(fixture.workdir, 'everyharness.yaml')
+    writeFileSync(
+      yamlPath,
+      readFileSync(yamlPath, 'utf8').replace(
+        'description: Fixture plugin exercising every component type',
+        'description: Same-repo PR description',
+      ),
+    )
+    runGit(['add', 'everyharness.yaml'], fixture.workspace)
+    gitCommitAsTestUser(fixture.workspace, 'edit on same-repo PR')
+    runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-samerepo-pr-')
+    const outFile = join(tempRoot, 'out.txt')
+    const streams = makeMemoryStreams()
+    const eventPath = writeEventPayload(tempRoot, {
+      pull_request: { head: { repo: { full_name: 'owner/repo' } } },
+    })
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_EVENT_NAME: 'pull_request',
+        GITHUB_REPOSITORY: 'owner/repo',
+        GITHUB_HEAD_REF: 'feat/x',
+        GITHUB_EVENT_PATH: eventPath,
+        INPUT_MODE: 'commit',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(res.exitCode).toBe(0)
+    expect(res.outputs.committed).toBe('true')
+    expect(res.outputs['commit-sha']).toMatch(/^[0-9a-f]{40}$/)
+  })
+
+  it('rejects detached HEAD and branch mismatches on push and pull_request', async () => {
+    // 1. detached HEAD -> exit 1
+    {
+      const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+      runGit(['checkout', '--detach', 'HEAD'], fixture.workspace)
+      const npm = createOfflineNpmShim()
+      const tempRoot = makeTempDir('eh-detached-')
+      const outFile = join(tempRoot, 'out.txt')
+      const streams = makeMemoryStreams()
+
+      const res = await runAction({
+        platform: 'linux',
+        actionRoot: REPO_ROOT,
+        stdout: streams.stdout,
+        stderr: streams.stderr,
+        env: {
+          PATH: `${npm.binDir}:${process.env.PATH}`,
+          RUNNER_TEMP: tempRoot,
+          GITHUB_WORKSPACE: fixture.workspace,
+          GITHUB_OUTPUT: outFile,
+          GITHUB_EVENT_NAME: 'push',
+          GITHUB_REF: 'refs/heads/feat/x',
+          INPUT_MODE: 'commit',
+          INPUT_VERSION: 'source',
+        },
+      })
+
+      expect(res.exitCode).toBe(1)
+      expect(res.outputs.committed).toBe('false')
+      expect(streams.getStdout()).toContain('::error')
+    }
+
+    // 2. branch mismatch on push -> exit 1 naming both branches
+    {
+      const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+      const npm = createOfflineNpmShim()
+      const tempRoot = makeTempDir('eh-branch-mismatch-')
+      const outFile = join(tempRoot, 'out.txt')
+      const streams = makeMemoryStreams()
+
+      const res = await runAction({
+        platform: 'linux',
+        actionRoot: REPO_ROOT,
+        stdout: streams.stdout,
+        stderr: streams.stderr,
+        env: {
+          PATH: `${npm.binDir}:${process.env.PATH}`,
+          RUNNER_TEMP: tempRoot,
+          GITHUB_WORKSPACE: fixture.workspace,
+          GITHUB_OUTPUT: outFile,
+          GITHUB_EVENT_NAME: 'push',
+          GITHUB_REF: 'refs/heads/other',
+          INPUT_MODE: 'commit',
+          INPUT_VERSION: 'source',
+        },
+      })
+
+      expect(res.exitCode).toBe(1)
+      expect(res.outputs.committed).toBe('false')
+      expect(streams.getStdout()).toContain('feat/x')
+      expect(streams.getStdout()).toContain('other')
+    }
+
+    // 3. branch mismatch on same-repo pull_request -> exit 1 naming both branches
+    {
+      const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+      const npm = createOfflineNpmShim()
+      const tempRoot = makeTempDir('eh-pr-branch-mismatch-')
+      const outFile = join(tempRoot, 'out.txt')
+      const streams = makeMemoryStreams()
+      const eventPath = writeEventPayload(tempRoot, {
+        pull_request: { head: { repo: { full_name: 'owner/repo' } } },
+      })
+
+      const res = await runAction({
+        platform: 'linux',
+        actionRoot: REPO_ROOT,
+        stdout: streams.stdout,
+        stderr: streams.stderr,
+        env: {
+          PATH: `${npm.binDir}:${process.env.PATH}`,
+          RUNNER_TEMP: tempRoot,
+          GITHUB_WORKSPACE: fixture.workspace,
+          GITHUB_OUTPUT: outFile,
+          GITHUB_EVENT_NAME: 'pull_request',
+          GITHUB_REPOSITORY: 'owner/repo',
+          GITHUB_HEAD_REF: 'other-pr-branch',
+          GITHUB_EVENT_PATH: eventPath,
+          INPUT_MODE: 'commit',
+          INPUT_VERSION: 'source',
+        },
+      })
+
+      expect(res.exitCode).toBe(1)
+      expect(res.outputs.committed).toBe('false')
+      expect(streams.getStdout()).toContain('feat/x')
+      expect(streams.getStdout()).toContain('other-pr-branch')
+    }
+  })
+
+  it('blocks hand-edited drift under drift=fail and regenerates under drift=overwrite', async () => {
+    const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+    const claudePluginPath = join(fixture.workdir, '.claude-plugin', 'plugin.json')
+    const handEdited = readFileSync(claudePluginPath, 'utf8').replace('kitchen-sink', 'hand-edited-name')
+    writeFileSync(claudePluginPath, handEdited)
+    runGit(['add', '.claude-plugin/plugin.json'], fixture.workspace)
+    const driftSha = gitCommitAsTestUser(fixture.workspace, 'hand edit generated file')
+    runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-drift-')
+    const outFail = join(tempRoot, 'out-fail.txt')
+    const summaryFail = join(tempRoot, 'summary-fail.md')
+    const streamsFail = makeMemoryStreams()
+
+    const resFail = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streamsFail.stdout,
+      stderr: streamsFail.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFail,
+        GITHUB_STEP_SUMMARY: summaryFail,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REF: 'refs/heads/feat/x',
+        INPUT_MODE: 'commit',
+        INPUT_DRIFT: 'fail',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(resFail.exitCode).toBe(3)
+    expect(resFail.outputs.changed).toBe('true')
+    expect(resFail.outputs.committed).toBe('false')
+    expect(readFileSync(claudePluginPath, 'utf8')).toBe(handEdited)
+    expect(streamsFail.getStdout()).toContain('drift: overwrite')
+    expect(readFileSync(summaryFail, 'utf8')).toContain('drift: overwrite')
+    expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
+      driftSha,
+    )
+
+    const outOverwrite = join(tempRoot, 'out-overwrite.txt')
+    const streamsOverwrite = makeMemoryStreams()
+    const resOverwrite = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streamsOverwrite.stdout,
+      stderr: streamsOverwrite.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outOverwrite,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REF: 'refs/heads/feat/x',
+        INPUT_MODE: 'commit',
+        INPUT_DRIFT: 'overwrite',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(resOverwrite.exitCode).toBe(0)
+    expect(resOverwrite.outputs.changed).toBe('true')
+    expect(resOverwrite.outputs.committed).toBe('true')
+    expect(streamsOverwrite.getStdout()).toContain('::notice::')
+    expect(readFileSync(claudePluginPath, 'utf8')).toContain('"name": "kitchen-sink"')
+    expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
+      resOverwrite.outputs['commit-sha'],
+    )
+  })
+
+  it('fails exitCode 1 on unowned conflicting files even with drift=overwrite (never --force)', async () => {
+    const fixture = createGitPluginWithBareRemote({
+      branch: 'feat/x',
+      mutateBeforeGenerate: (workdir) => {
+        const y = join(workdir, 'everyharness.yaml')
+        writeFileSync(y, readFileSync(y, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'))
+      },
+    })
+    writeFileSync(join(fixture.workdir, 'GEMINI.md'), '# hand authored user doc\n')
+    const y = join(fixture.workdir, 'everyharness.yaml')
+    writeFileSync(y, readFileSync(y, 'utf8').replace('  exclude: [gemini]\n', ''))
+    runGit(['add', 'GEMINI.md', 'everyharness.yaml'], fixture.workspace)
+    const headBefore = gitCommitAsTestUser(fixture.workspace, 'add unowned GEMINI.md and enable gemini')
+    runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-unowned-')
+    const outFile = join(tempRoot, 'out.txt')
+    const streams = makeMemoryStreams()
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REF: 'refs/heads/feat/x',
+        INPUT_MODE: 'commit',
+        INPUT_DRIFT: 'overwrite',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(res.exitCode).toBe(1)
+    expect(res.outputs.committed).toBe('false')
+    expect(streams.getStdout()).toContain('::error')
+    expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
+      headBefore,
+    )
+  })
+
+  it('bootstraps first-time generation when no manifest exists yet', async () => {
+    const fixture = createGitPluginWithBareRemote({
+      branch: 'feat/x',
+      generateInitial: false,
+    })
+
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-bootstrap-')
+    const outFile = join(tempRoot, 'out.txt')
+    const streams = makeMemoryStreams()
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REF: 'refs/heads/feat/x',
+        INPUT_MODE: 'commit',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(res.exitCode).toBe(0)
+    expect(res.outputs.changed).toBe('true')
+    expect(res.outputs.committed).toBe('true')
+    expect(existsSync(join(fixture.workdir, MANIFEST_PATH))).toBe(true)
+    expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
+      res.outputs['commit-sha'],
+    )
+  })
+
+  it('repairs pre-existing schema errors on valid config and aborts exitCode 2 when schema errors persist', async () => {
+    // 1. Schema error in everyharness.yaml causes post-generate check to abort with exit 2 before staging
+    {
+      const fixture = createGitPluginWithBareRemote({
+        branch: 'feat/x',
+        mutateBeforeGenerate: (workdir) => {
+          const y = join(workdir, 'everyharness.yaml')
+          writeFileSync(y, readFileSync(y, 'utf8').replace('    manifest:\n', '    manifest:\n      name: null\n'))
+        },
+      })
+
+      const npm = createOfflineNpmShim()
+      const tempRoot = makeTempDir('eh-schema-commit-')
+      const outFile = join(tempRoot, 'out.txt')
+      const streams = makeMemoryStreams()
+
+      const res = await runAction({
+        platform: 'linux',
+        actionRoot: REPO_ROOT,
+        stdout: streams.stdout,
+        stderr: streams.stderr,
+        env: {
+          PATH: `${npm.binDir}:${process.env.PATH}`,
+          RUNNER_TEMP: tempRoot,
+          GITHUB_WORKSPACE: fixture.workspace,
+          GITHUB_OUTPUT: outFile,
+          GITHUB_EVENT_NAME: 'push',
+          GITHUB_REF: 'refs/heads/feat/x',
+          INPUT_MODE: 'commit',
+          INPUT_VERSION: 'source',
+        },
+      })
+
+      expect(res.exitCode).toBe(2)
+      expect(res.outputs.committed).toBe('false')
+      expect(res.outputs['commit-sha']).toBe('')
+      expect(streams.getStdout()).toContain('.claude-plugin/plugin.json')
+      expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
+        fixture.initialSha,
+      )
+    }
+
+    // 2. Pre-generate validate exit 2 (schema error with no drift) is repaired by regeneration
+    {
+      const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+      const pluginJsonRel = '.claude-plugin/plugin.json'
+      const pluginJsonAbs = join(fixture.workdir, pluginJsonRel)
+      const brokenObj = JSON.parse(readFileSync(pluginJsonAbs, 'utf8')) as Record<string, unknown>
+      brokenObj.name = null
+      const brokenText = JSON.stringify(brokenObj, null, 2) + '\n'
+      writeFileSync(pluginJsonAbs, brokenText)
+      const manifestAbs = join(fixture.workdir, MANIFEST_PATH)
+      const manifest = JSON.parse(readFileSync(manifestAbs, 'utf8')) as {
+        files: Record<string, { sha256: string }>
+      }
+      const { createHash } = await import('node:crypto')
+      manifest.files[pluginJsonRel].sha256 = createHash('sha256').update(brokenText).digest('hex')
+      writeFileSync(manifestAbs, JSON.stringify(manifest, null, 2) + '\n')
+      runGit(['add', pluginJsonRel, MANIFEST_PATH], fixture.workspace)
+      gitCommitAsTestUser(fixture.workspace, 'schema error matching manifest')
+      runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+      const npm = createOfflineNpmShim()
+      const tempRoot = makeTempDir('eh-schema-repair-')
+      const outFile = join(tempRoot, 'out.txt')
+      const streams = makeMemoryStreams()
+
+      const res = await runAction({
+        platform: 'linux',
+        actionRoot: REPO_ROOT,
+        stdout: streams.stdout,
+        stderr: streams.stderr,
+        env: {
+          PATH: `${npm.binDir}:${process.env.PATH}`,
+          RUNNER_TEMP: tempRoot,
+          GITHUB_WORKSPACE: fixture.workspace,
+          GITHUB_OUTPUT: outFile,
+          GITHUB_EVENT_NAME: 'push',
+          GITHUB_REF: 'refs/heads/feat/x',
+          INPUT_MODE: 'commit',
+          INPUT_VERSION: 'source',
+        },
+      })
+
+      expect(res.exitCode).toBe(0)
+      expect(res.outputs.committed).toBe('true')
+      expect(JSON.parse(readFileSync(pluginJsonAbs, 'utf8')).name).toBe('kitchen-sink')
+    }
+  })
+
+  it('propagates exitCode 3 when release.files disagree during bump --check', async () => {
+    const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+    writeFileSync(join(fixture.workdir, 'release.json'), JSON.stringify({ version: '9.9.9' }) + '\n')
+    runGit(['add', 'release.json'], fixture.workspace)
+    const headBefore = gitCommitAsTestUser(fixture.workspace, 'mismatch release.json')
+    runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-bump-commit-')
+    const outFile = join(tempRoot, 'out.txt')
+    const streams = makeMemoryStreams()
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REF: 'refs/heads/feat/x',
+        INPUT_MODE: 'commit',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(res.exitCode).toBe(3)
+    expect(res.outputs.changed).toBe('true')
+    expect(res.outputs.committed).toBe('false')
+    expect(streams.getStdout()).toContain('::error')
+    expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
+      headBefore,
+    )
+  })
+
+  it('rejects push via --force-with-lease when bare remote advances mid-run', async () => {
+    const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+    const secondClone = makeTempDir('eh-second-clone-')
+    runGit(['clone', '--branch', 'feat/x', fixture.bareDir, secondClone], secondClone)
+
+    const yamlPath = join(fixture.workdir, 'everyharness.yaml')
+    writeFileSync(
+      yamlPath,
+      readFileSync(yamlPath, 'utf8').replace(
+        'description: Fixture plugin exercising every component type',
+        'description: Race test',
+      ),
+    )
+    runGit(['add', 'everyharness.yaml'], fixture.workspace)
+    gitCommitAsTestUser(fixture.workspace, 'stale change')
+    runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+    runGit(['pull', 'origin', 'feat/x'], secondClone)
+    writeFileSync(join(secondClone, 'concurrent.txt'), 'concurrent push\n')
+    runGit(['add', 'concurrent.txt'], secondClone)
+    const concurrentSha = gitCommitAsTestUser(secondClone, 'concurrent commit')
+
+    const prePushHook = join(fixture.workspace, '.git', 'hooks', 'pre-push')
+    writeFileSync(
+      prePushHook,
+      `#!/bin/sh\ngit -C "${secondClone}" push origin feat/x >/dev/null 2>&1\n`,
+    )
+    chmodSync(prePushHook, 0o755)
+
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-lease-adv-')
+    const outFile = join(tempRoot, 'out.txt')
+    const streams = makeMemoryStreams()
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REF: 'refs/heads/feat/x',
+        INPUT_MODE: 'commit',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(res.exitCode).toBe(1)
+    expect(res.outputs.committed).toBe('false')
+    expect(res.outputs['commit-sha']).toBe('')
+    expect(parseGithubOutputs(outFile).committed).toBe('false')
+    expect(parseGithubOutputs(outFile)['commit-sha']).toBe('')
+    expect(streams.getStdout()).toContain('::error')
+    expect(streams.getStdout()).toMatch(/concurrent|lease|actions\/checkout/i)
+    expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
+      concurrentSha,
+    )
+  })
+
+  it('rejects push via --force-with-lease when bare remote rewinds mid-run', async () => {
+    const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+    const yamlPath = join(fixture.workdir, 'everyharness.yaml')
+    writeFileSync(
+      yamlPath,
+      readFileSync(yamlPath, 'utf8').replace(
+        'description: Fixture plugin exercising every component type',
+        'description: Rewind test',
+      ),
+    )
+    runGit(['add', 'everyharness.yaml'], fixture.workspace)
+    gitCommitAsTestUser(fixture.workspace, 'stale change')
+    runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+    const prePushHook = join(fixture.workspace, '.git', 'hooks', 'pre-push')
+    writeFileSync(
+      prePushHook,
+      `#!/bin/sh\ngit --git-dir="${fixture.bareDir}" update-ref refs/heads/feat/x "${fixture.initialSha}"\n`,
+    )
+    chmodSync(prePushHook, 0o755)
+
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-lease-rew-')
+    const outFile = join(tempRoot, 'out.txt')
+    const streams = makeMemoryStreams()
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REF: 'refs/heads/feat/x',
+        INPUT_MODE: 'commit',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(res.exitCode).toBe(1)
+    expect(res.outputs.committed).toBe('false')
+    expect(res.outputs['commit-sha']).toBe('')
+    expect(streams.getStdout()).toContain('::error')
+    expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
+      fixture.initialSha,
+    )
+  })
+})
