@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest'
-import { cpSync, mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { cpSync, mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
-import { generate } from '../src/generate.js'
+import { generate, checkGenerate } from '../src/generate.js'
+import { injectReadme } from '../src/docs-emit.js'
+import { buildModel } from '../src/model.js'
+import { ConfigError } from '../src/config.js'
 import { MANIFEST_PATH, checkDrift } from '../src/manifest.js'
 import type { HarnessAdapter } from '../src/adapters/index.js'
 import { opencode } from '../src/adapters/opencode.js'
@@ -378,5 +381,92 @@ describe('generate', () => {
     writeFileSync(join(dir, 'GEMINI.md'), generatedGeminiContent)
     expect(() => generate(dir)).not.toThrow()
     expect(existsSync(join(dir, MANIFEST_PATH))).toBe(true)
+  })
+})
+
+describe('checkGenerate', () => {
+  it('returns fresh: true on fresh fixture, ignores tool-version-only diff, and writes nothing', () => {
+    const dir = freshFixture()
+    generate(dir)
+    const beforeManifest = readFileSync(join(dir, MANIFEST_PATH), 'utf8')
+    const beforeReadme = readFileSync(join(dir, 'README.md'), 'utf8')
+    expect(checkGenerate(dir)).toMatchObject({ fresh: true, missingManifest: false, added: [], modified: [], pruned: [], manifestMismatch: false, readmeOutdated: false })
+    expect(readFileSync(join(dir, MANIFEST_PATH), 'utf8')).toBe(beforeManifest)
+    expect(readFileSync(join(dir, 'README.md'), 'utf8')).toBe(beforeReadme)
+
+    const m = JSON.parse(beforeManifest)
+    m.tool = 'everyharness@1.0.0'
+    writeFileSync(join(dir, MANIFEST_PATH), JSON.stringify(m, null, 2) + '\n')
+    expect(checkGenerate(dir).fresh).toBe(true)
+  })
+
+  it('detects omitted manifest entries, config/SKILL/README staleness without mutating disk, and byte/exec/missing drift', () => {
+    const dir = freshFixture()
+    generate(dir)
+    const mp = join(dir, MANIFEST_PATH)
+    const m = JSON.parse(readFileSync(mp, 'utf8'))
+    delete m.files['GEMINI.md']
+    writeFileSync(mp, JSON.stringify(m, null, 2) + '\n')
+    expect(checkGenerate(dir)).toMatchObject({ fresh: false, manifestMismatch: true })
+
+    // Config & README staleness without disk mutation
+    generate(dir)
+    const yamlPath = join(dir, 'everyharness.yaml')
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'))
+    const beforeManifest = readFileSync(mp, 'utf8')
+    const beforeReadme = readFileSync(join(dir, 'README.md'), 'utf8')
+    const stale = checkGenerate(dir)
+    expect(stale).toMatchObject({ fresh: false, readmeOutdated: true })
+    expect(stale.pruned).toContain('GEMINI.md')
+    expect(readFileSync(mp, 'utf8')).toBe(beforeManifest)
+    expect(readFileSync(join(dir, 'README.md'), 'utf8')).toBe(beforeReadme)
+
+    // SKILL.md staleness
+    const skillDir = freshFixture()
+    generate(skillDir)
+    const skillPath = join(skillDir, 'skills/greeting/SKILL.md')
+    writeFileSync(skillPath, readFileSync(skillPath, 'utf8').replace('name: greeting', 'name: greeting-renamed'))
+    const beforeMuse = readFileSync(join(skillDir, '.muse-plugin/plugin.json'), 'utf8')
+    expect(checkGenerate(skillDir).modified).toContain('.muse-plugin/plugin.json')
+    expect(readFileSync(join(skillDir, '.muse-plugin/plugin.json'), 'utf8')).toBe(beforeMuse)
+
+    // Modified file, missing file, POSIX exec bit, missing manifest
+    const dirDrift = freshFixture()
+    generate(dirDrift)
+    writeFileSync(join(dirDrift, 'GEMINI.md'), 'hand-edited\n')
+    expect(checkGenerate(dirDrift).modified).toContain('GEMINI.md')
+    generate(dirDrift)
+    rmSync(join(dirDrift, 'GEMINI.md'))
+    expect(checkGenerate(dirDrift).added).toContain('GEMINI.md')
+    generate(dirDrift)
+    chmodSync(join(dirDrift, 'hooks/everyharness/session-start'), 0o644)
+    expect(checkGenerate(dirDrift).modified).toContain('hooks/everyharness/session-start')
+    expect(checkGenerate(dirDrift, undefined, { checkExecBit: false }).fresh).toBe(true)
+    rmSync(join(dirDrift, MANIFEST_PATH))
+    expect(checkGenerate(dirDrift)).toMatchObject({ fresh: false, missingManifest: true })
+  })
+
+  it('injectReadme supports dryRun and checkGenerate throws ConfigError on unowned conflicts, corrupt JSON, or unsafe paths', () => {
+    const dirDry = freshFixture()
+    const before = readFileSync(join(dirDry, 'README.md'), 'utf8')
+    expect(injectReadme(dirDry, buildModel(dirDry), [opencode], { dryRun: true })).toEqual({ injected: true })
+    expect(readFileSync(join(dirDry, 'README.md'), 'utf8')).toBe(before)
+
+    const dirConflict = freshFixture()
+    writeFileSync(join(dirConflict, 'GEMINI.md'), 'hand-written\n')
+    expect(() => checkGenerate(dirConflict)).toThrow(ConfigError)
+
+    const dirCorrupt = freshFixture()
+    generate(dirCorrupt)
+    writeFileSync(join(dirCorrupt, MANIFEST_PATH), 'not json')
+    expect(() => checkGenerate(dirCorrupt)).toThrow(ConfigError)
+
+    const dirUnsafe = freshFixture()
+    generate(dirUnsafe)
+    const mp = join(dirUnsafe, MANIFEST_PATH)
+    const m = JSON.parse(readFileSync(mp, 'utf8'))
+    m.files['../escape.txt'] = { sha256: '0'.repeat(64) }
+    writeFileSync(mp, JSON.stringify(m))
+    expect(() => checkGenerate(dirUnsafe)).toThrow(ConfigError)
   })
 })

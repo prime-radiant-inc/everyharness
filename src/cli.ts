@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { Command } from 'commander'
-import { generate, TOOL_VERSION } from './generate.js'
+import { generate, checkGenerate, TOOL_VERSION, type CheckGenerateResult } from './generate.js'
 import { validate } from './validate.js'
+import { MANIFEST_PATH } from './manifest.js'
 import { renderMatrix } from './matrix.js'
 import { init } from './init.js'
 import { importPlugin } from './import.js'
@@ -60,6 +61,17 @@ function printBump(result: BumpResult): void {
   printAudit(result.audit)
 }
 
+function generateStaleLines(result: CheckGenerateResult): string[] {
+  const lines: string[] = []
+  if (result.missingManifest) lines.push(`stale: missing generation manifest (${MANIFEST_PATH}) (run \`everyharness generate\`)`)
+  else if (result.manifestMismatch) lines.push(`stale: ${MANIFEST_PATH} entries do not match expected generation (run \`everyharness generate\`)`)
+  for (const p of result.added) lines.push(`stale: ${p} needs to be generated (run \`everyharness generate\`)`)
+  for (const p of result.modified) lines.push(`stale: ${p} is out of date (run \`everyharness generate\`)`)
+  for (const p of result.pruned) lines.push(`stale: ${p} would be pruned (run \`everyharness generate\`)`)
+  if (result.readmeOutdated) lines.push('stale: README.md install section is out of date (run `everyharness generate`)')
+  return lines
+}
+
 const program = new Command()
 
 program
@@ -97,7 +109,21 @@ program
   .description('Generate per-harness plugin files from everyharness.yaml')
   .option('--dir <path>', 'plugin root directory', '.')
   .option('--force', 'overwrite existing files not created by everyharness', false)
-  .action((opts: { dir: string; force: boolean }) => {
+  .option('--check', 'check whether generated files and manifest are up to date without writing', false)
+  .action((opts: { dir: string; force: boolean; check: boolean }) => {
+    if (opts.check && opts.force) {
+      throw new ConfigError('generate: --check and --force cannot be used together')
+    }
+    if (opts.check) {
+      const result = checkGenerate(opts.dir)
+      for (const warning of result.warnings) console.warn(`warning: ${warning}`)
+      if (!result.fresh) {
+        for (const line of generateStaleLines(result)) console.error(line)
+        process.exit(3)
+      }
+      console.log('generate --check: fresh')
+      return
+    }
     const result = generate(opts.dir, undefined, { force: opts.force })
     for (const warning of result.warnings) console.warn(`warning: ${warning}`)
     if (result.pruned.length > 0) {

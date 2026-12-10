@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, statSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { writeFileSet, deepMerge } from '../src/fileset.js'
-import { saveManifest, checkDrift, MANIFEST_PATH } from '../src/manifest.js'
+import { saveManifest, checkDrift, buildManifest, MANIFEST_PATH } from '../src/manifest.js'
 import { ConfigError } from '../src/config.js'
 
 function tmp(): string {
@@ -43,6 +43,15 @@ describe('writeFileSet', () => {
       ]),
     ).toThrowError(ConfigError)
     expect(existsSync(join(dir, 'good.txt'))).toBe(false)
+  })
+
+  it('clears an accidental executable bit on non-executable generated files', () => {
+    const dir = tmp()
+    writeFileSet(dir, [{ path: 'docs/guide.md', content: '# guide\n', executable: true }])
+    expect(statSync(join(dir, 'docs/guide.md')).mode & 0o111).not.toBe(0)
+
+    writeFileSet(dir, [{ path: 'docs/guide.md', content: '# guide\n' }])
+    expect(statSync(join(dir, 'docs/guide.md')).mode & 0o111).toBe(0)
   })
 })
 
@@ -185,5 +194,20 @@ describe('manifest + drift', () => {
     writeFileSync(join(dir, MANIFEST_PATH), '{"schema":1}')
     expect(() => checkDrift(dir)).toThrowError(ConfigError)
     expect(() => checkDrift(dir)).toThrowError(/unrecognized format/)
+  })
+
+  it('buildManifest sorts entries and records sha256 and executable flags', () => {
+    const m = buildManifest(
+      [
+        { path: 'z.txt', content: 'z' },
+        { path: 'a.sh', content: '#!/bin/sh\n', executable: true },
+      ],
+      '1.1.0',
+    )
+    expect(m.schema).toBe(1)
+    expect(m.tool).toBe('everyharness@1.1.0')
+    expect(Object.keys(m.files)).toEqual(['a.sh', 'z.txt'])
+    expect(m.files['a.sh'].executable).toBe(true)
+    expect(m.files['z.txt'].executable).toBeUndefined()
   })
 })

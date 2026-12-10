@@ -206,4 +206,19 @@ describe('CLI end-to-end', () => {
     expect(validateResult.status).toBe(0)
     expect(validateResult.stdout).toContain('validate: clean')
   })
+
+  it('generate --check exits 0 when fresh, 3 when stale, and 1 with --force', () => {
+    const dir = tmpPluginDir()
+    runCli(['generate'], dir)
+    expect(runCli(['generate', '--check'], dir).status).toBe(0)
+
+    const yamlPath = join(dir, 'everyharness.yaml')
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'))
+    const beforeManifest = readFileSync(join(dir, '.everyharness', 'manifest.json'), 'utf8')
+    const stale = runCli(['generate', '--check'], dir)
+    expect(stale.status).toBe(3)
+    expect(stale.stderr).toContain('GEMINI.md')
+    expect(readFileSync(join(dir, '.everyharness', 'manifest.json'), 'utf8')).toBe(beforeManifest)
+    expect(runCli(['generate', '--check', '--force'], dir).status).toBe(1)
+  })
 })

@@ -12,7 +12,7 @@ export type FileSet = GeneratedFile[]
 export function writeFileSet(root: string, files: FileSet): void {
   const rootAbs = resolve(root)
   const resolved = files.map((file) => {
-    if (isAbsolute(file.path)) {
+    if (!file.path || isAbsolute(file.path)) {
       throw new ConfigError(`generated file path must be relative to plugin root: ${file.path}`)
     }
     const abs = resolve(root, file.path)
@@ -24,7 +24,7 @@ export function writeFileSet(root: string, files: FileSet): void {
   for (const { file, abs } of resolved) {
     mkdirSync(dirname(abs), { recursive: true })
     writeFileSync(abs, file.content)
-    if (file.executable) chmodSync(abs, 0o755)
+    chmodSync(abs, file.executable ? 0o755 : 0o644)
   }
 }
 

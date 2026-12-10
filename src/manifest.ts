@@ -41,16 +41,20 @@ export function loadManifest(root: string): GenerationManifest | undefined {
   return m
 }
 
-export function saveManifest(root: string, files: FileSet, toolVersion: string): void {
-  const manifest: GenerationManifest = {
+export function buildManifest(files: FileSet, toolVersion: string): GenerationManifest {
+  return {
     schema: 1,
     tool: `everyharness@${toolVersion}`,
     files: Object.fromEntries(
       [...files]
-        .sort((a, b) => (a.path < b.path ? -1 : 1))
+        .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
         .map((f) => [f.path, { sha256: sha256(f.content), ...(f.executable ? { executable: true as const } : {}) }]),
     ),
   }
+}
+
+export function saveManifest(root: string, files: FileSet, toolVersion: string): void {
+  const manifest = buildManifest(files, toolVersion)
   const abs = join(root, MANIFEST_PATH)
   mkdirSync(dirname(abs), { recursive: true })
   writeFileSync(abs, JSON.stringify(manifest, null, 2) + '\n')
