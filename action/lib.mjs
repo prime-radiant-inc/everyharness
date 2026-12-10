@@ -21,6 +21,7 @@ const MAX_ERROR_ANNOTATIONS = 10
 const MAX_SUMMARY_BYTES = 1024 * 1024
 const MANIFEST_REL_PATH = join('.everyharness', 'manifest.json')
 const MANIFEST_TOOL_PREFIX = 'everyharness@'
+const GIT_MAX_BUFFER = 16 * 1024 * 1024
 
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/
@@ -569,6 +570,11 @@ function writeSummaryBlock(summaryPath, heading, status, mode, resolvedVersion, 
   )
 }
 
+function formatRemediationCmd(cliVersion, subcommand, workdirRel) {
+  const dirFlag = workdirRel ? ` --dir ${workdirRel}` : ''
+  return `npx everyharness@${cliVersion} ${subcommand}${dirFlag}`
+}
+
 function reportCliFailure({
   exitCode,
   modeLabel,
@@ -581,6 +587,7 @@ function reportCliFailure({
   summaryPath,
   primaryAnnotation,
   extraSummaryLines = [],
+  remediation,
 }) {
   outputs.changed = exitCode === 3 ? 'true' : 'false'
   outputs.committed = 'false'
@@ -589,9 +596,8 @@ function reportCliFailure({
   const lines = rawDiag ? rawDiag.split(/\r?\n/).filter((l) => l.length > 0) : []
   const errorLines = lines.filter((l) => !l.startsWith('warning: '))
 
-  const regenCmd = workdirRel
-    ? `npx everyharness@${cliVersion} generate --dir ${workdirRel}`
-    : `npx everyharness@${cliVersion} generate`
+  const regenCmd = formatRemediationCmd(cliVersion, 'generate', workdirRel)
+  const bumpCmd = formatRemediationCmd(cliVersion, 'bump <version>', workdirRel)
 
   if (primaryAnnotation) {
     emitError(primaryAnnotation)
@@ -636,7 +642,19 @@ function reportCliFailure({
 
   const summaryExtra = [...extraSummaryLines]
   if (exitCode === 3) {
-    summaryExtra.push(`- **Remediation:** Run \`${regenCmd}\``)
+    let resolvedRemediation = remediation
+    if (!resolvedRemediation) {
+      const hasVersionDrift = errorLines.some((l) => l.startsWith('version: '))
+      const hasGenOrDrift = errorLines.some((l) => l.startsWith('stale: ') || l.startsWith('drift: '))
+      if (hasVersionDrift && hasGenOrDrift) {
+        resolvedRemediation = `Run \`${regenCmd}\` and \`${bumpCmd}\``
+      } else if (hasVersionDrift) {
+        resolvedRemediation = `Run \`${bumpCmd}\``
+      } else {
+        resolvedRemediation = `Run \`${regenCmd}\``
+      }
+    }
+    summaryExtra.push(`- **Remediation:** ${resolvedRemediation}`)
   }
   if (lines.length > 0) {
     summaryExtra.push('', '#### Diagnostics', '', ...lines.map((l) => `- \`${l.replace(/`/g, "'")}\``))
@@ -713,7 +731,7 @@ const BOT_NAME = 'github-actions[bot]'
 const BOT_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com'
 
 function runGit(args, cwd, env) {
-  return spawnSync('git', args, { cwd, env, encoding: 'utf8' })
+  return spawnSync('git', args, { cwd, env, encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER })
 }
 
 function gitOrThrow(args, cwd, env, label) {
@@ -1106,6 +1124,7 @@ function runCommitPreGenerateGuard({
       return { done: true, result: { exitCode: 0, outputs } }
     }
     if (bumpCheckRes.status === 3) {
+      const bumpCmd = formatRemediationCmd(cliVersion, 'bump <version>', workdirRel)
       return {
         done: true,
         result: reportCliFailure({
@@ -1121,8 +1140,9 @@ function runCommitPreGenerateGuard({
           primaryAnnotation: {
             file: repoRelativePath(workdirRel, 'everyharness.yaml'),
             title: 'Release version mismatch',
-            message: `Declared release.files versions disagree with everyharness.yaml. Run \`npx everyharness@${cliVersion} bump <version>\` to align release files.`,
+            message: `Declared release.files versions disagree with everyharness.yaml. Run \`${bumpCmd}\` to align release files.`,
           },
+          remediation: `Run \`${bumpCmd}\``,
         }),
       }
     }
@@ -1181,7 +1201,7 @@ export async function runCommitMode({
     )
   }
 
-  if (eventName === 'merge_group') {
+  const fallbackToReadOnlyCheck = async () => {
     emitNotice('Read-only event context; falling back to check mode')
     return await runCheckMode({
       cliPath,
@@ -1197,10 +1217,18 @@ export async function runCommitMode({
     })
   }
 
-  if (eventName === 'pull_request' && env.GITHUB_EVENT_PATH) {
+  if (eventName === 'merge_group') {
+    return await fallbackToReadOnlyCheck()
+  }
+
+  if (eventName === 'pull_request') {
+    const eventPath = (env.GITHUB_EVENT_PATH ?? '').trim()
+    if (!eventPath) {
+      return await fallbackToReadOnlyCheck()
+    }
     let eventData
     try {
-      eventData = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'))
+      eventData = JSON.parse(readFileSync(eventPath, 'utf8'))
     } catch (err) {
       return failCommitStep(
         summaryPath,
@@ -1208,24 +1236,13 @@ export async function runCommitMode({
         workdirRel,
         emitError,
         'Invalid event payload',
-        `Failed to read GITHUB_EVENT_PATH (${env.GITHUB_EVENT_PATH}): ${err instanceof Error ? err.message : String(err)}`,
+        `Failed to read GITHUB_EVENT_PATH (${eventPath}): ${err instanceof Error ? err.message : String(err)}`,
       )
     }
     const headRepo = eventData?.pull_request?.head?.repo?.full_name
-    if (!headRepo || !env.GITHUB_REPOSITORY || headRepo !== env.GITHUB_REPOSITORY) {
-      emitNotice('Read-only event context; falling back to check mode')
-      return await runCheckMode({
-        cliPath,
-        cliVersion,
-        workdir,
-        workdirRel,
-        env,
-        stdout,
-        stderr,
-        outputs,
-        emitError,
-        summaryPath,
-      })
+    const repoName = (env.GITHUB_REPOSITORY ?? '').trim()
+    if (!headRepo || !repoName || headRepo !== repoName) {
+      return await fallbackToReadOnlyCheck()
     }
   }
 
@@ -1416,19 +1433,27 @@ export async function runCommitMode({
     throw new Error(`Pre-push assertion failed: commit includes unexpected path(s): ${unexpectedPaths.join(', ')}`)
   }
 
-  const lsTreeOut = gitOrThrow(['ls-tree', '-r', '-z', 'HEAD'], gitRoot, env, 'git ls-tree HEAD failed')
-  const treeModes = new Map()
-  for (const rec of lsTreeOut.split('\0')) {
-    if (!rec) continue
-    const tabIdx = rec.indexOf('\t')
-    if (tabIdx === -1) continue
-    const mode = rec.slice(0, tabIdx).split(' ')[0]
-    const gitPath = rec.slice(tabIdx + 1)
-    treeModes.set(gitPath, mode)
-  }
-  for (const [rel, entry] of Object.entries(newManifest.files)) {
-    if (entry?.executable === true) {
-      const expectedGitPath = toGitPath(rel)
+  const execPaths = Object.entries(newManifest.files)
+    .filter(([, entry]) => entry?.executable === true)
+    .map(([rel]) => toGitPath(rel))
+
+  if (execPaths.length > 0) {
+    const lsTreeOut = gitOrThrow(
+      ['--literal-pathspecs', 'ls-tree', '-r', '-z', 'HEAD', '--', ...execPaths],
+      gitRoot,
+      env,
+      'git ls-tree HEAD failed',
+    )
+    const treeModes = new Map()
+    for (const rec of lsTreeOut.split('\0')) {
+      if (!rec) continue
+      const tabIdx = rec.indexOf('\t')
+      if (tabIdx === -1) continue
+      const mode = rec.slice(0, tabIdx).split(' ')[0]
+      const gitPath = rec.slice(tabIdx + 1)
+      treeModes.set(gitPath, mode)
+    }
+    for (const expectedGitPath of execPaths) {
       const actualMode = treeModes.get(expectedGitPath)
       if (actualMode !== '100755') {
         throw new Error(

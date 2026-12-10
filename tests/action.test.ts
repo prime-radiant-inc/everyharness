@@ -939,6 +939,72 @@ describe('mode: check end-to-end execution', () => {
     expect(streams2.getStdout()).toContain('::error')
   })
 
+  it('recommends bump <version> (not generate) in GITHUB_STEP_SUMMARY on release.json version mismatch in mode: check', async () => {
+    const { workspace } = createCleanGeneratedRepo()
+    writeFileSync(join(workspace, 'release.json'), JSON.stringify({ version: '9.9.9' }) + '\n')
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-check-bump-summary-')
+    const outFile = join(tempRoot, 'github-output.txt')
+    const summaryFile = join(tempRoot, 'github-summary.md')
+    const streams = makeMemoryStreams()
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_STEP_SUMMARY: summaryFile,
+        INPUT_MODE: 'check',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(res.exitCode).toBe(3)
+    const summary = readFileSync(summaryFile, 'utf8')
+    expect(summary).toContain('- **Remediation:** Run `npx everyharness@1.1.0 bump <version>`')
+    expect(summary).not.toContain('npx everyharness@1.1.0 generate')
+    expect(summary).not.toContain('everyharness generate')
+  })
+
+  it('recommends both generate and bump <version> in GITHUB_STEP_SUMMARY when both stale generation and release.json drift exist', async () => {
+    const { workspace, workdir } = createCleanGeneratedRepo()
+    writeFileSync(join(workdir, 'release.json'), JSON.stringify({ version: '9.9.9' }) + '\n')
+    const yamlPath = join(workdir, 'everyharness.yaml')
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'))
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-check-both-summary-')
+    const outFile = join(tempRoot, 'github-output.txt')
+    const summaryFile = join(tempRoot, 'github-summary.md')
+    const streams = makeMemoryStreams()
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_STEP_SUMMARY: summaryFile,
+        INPUT_MODE: 'check',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(res.exitCode).toBe(3)
+    const summary = readFileSync(summaryFile, 'utf8')
+    const remediationLine = summary.split('\n').find((l) => l.startsWith('- **Remediation:**')) ?? ''
+    expect(remediationLine).toContain('npx everyharness@1.1.0 generate')
+    expect(remediationLine).toContain('npx everyharness@1.1.0 bump <version>')
+  })
+
   it('action.yml defines exact node24 metadata, inputs, and outputs with zero nested uses', () => {
     const parsed = parseYaml(readFileSync(join(REPO_ROOT, 'action.yml'), 'utf8')) as {
       name: string
@@ -1009,6 +1075,63 @@ describe('mode: check end-to-end execution', () => {
     expect(out).not.toContain('README.md install section,')
   })
 })
+
+const REAL_GIT = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim() || 'git'
+
+interface ForwardingGitHandle {
+  binDir: string
+  readCalls: () => Array<{ args: string[]; cwd: string }>
+}
+
+function createForwardingGitShim(opts: { extraStdoutOnCommitBytes?: number } = {}): ForwardingGitHandle {
+  const root = makeTempDir('eh-git-shim-')
+  const binDir = join(root, 'bin')
+  const logPath = join(root, 'git-calls.jsonl')
+  mkdirSync(binDir, { recursive: true })
+
+  const script = `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process'
+import { appendFileSync, writeSync } from 'node:fs'
+
+const REAL_GIT = ${JSON.stringify(REAL_GIT)}
+const LOG_PATH = ${JSON.stringify(logPath)}
+const EXTRA_COMMIT_BYTES = ${Number(opts.extraStdoutOnCommitBytes ?? 0)}
+
+const args = process.argv.slice(2)
+appendFileSync(LOG_PATH, JSON.stringify({ args, cwd: process.cwd() }) + '\\n')
+
+const res = spawnSync(REAL_GIT, args, { stdio: ['inherit', 'pipe', 'pipe'] })
+if (res.stdout && res.stdout.length > 0) writeSync(1, res.stdout)
+if (res.stderr && res.stderr.length > 0) writeSync(2, res.stderr)
+if ((res.status ?? 1) === 0 && args[0] === 'commit' && EXTRA_COMMIT_BYTES > 0) {
+  const payload = Buffer.alloc(EXTRA_COMMIT_BYTES, 'a')
+  let offset = 0
+  while (offset < payload.length) {
+    offset += writeSync(1, payload, offset, payload.length - offset)
+  }
+}
+if (res.error) {
+  writeSync(2, res.error.message + '\\n')
+  process.exit(1)
+}
+process.exit(res.status ?? 1)
+`
+  const gitPath = join(binDir, 'git')
+  writeFileSync(gitPath, script, 'utf8')
+  chmodSync(gitPath, 0o755)
+
+  return {
+    binDir,
+    readCalls: () => {
+      if (!existsSync(logPath)) return []
+      return readFileSync(logPath, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { args: string[]; cwd: string })
+    },
+  }
+}
 
 function runGit(args: string[], cwd: string, extraEnv?: Record<string, string>): string {
   const res = spawnSync('git', args, {
@@ -1541,6 +1664,48 @@ describe('mode: commit end-to-end execution with bare git remotes', () => {
     }
   })
 
+  it('falls back to check mode on pull_request in mode: commit when GITHUB_EVENT_PATH is unset', async () => {
+    const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
+    const yamlPath = join(fixture.workdir, 'everyharness.yaml')
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'))
+    runGit(['add', 'everyharness.yaml'], fixture.workspace)
+    const headBefore = gitCommitAsTestUser(fixture.workspace, 'stale config')
+    runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-pr-no-event-path-')
+    const outFile = join(tempRoot, 'out.txt')
+    const streams = makeMemoryStreams()
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_EVENT_NAME: 'pull_request',
+        GITHUB_REPOSITORY: 'owner/repo',
+        GITHUB_HEAD_REF: 'feat/x',
+        INPUT_MODE: 'commit',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(res.exitCode).toBe(3)
+    expect(res.outputs.changed).toBe('true')
+    expect(res.outputs.committed).toBe('false')
+    expect(res.outputs['commit-sha']).toBe('')
+    expect(streams.getStdout()).toContain('::notice::Read-only event context; falling back to check mode')
+    expect(existsSync(join(fixture.workdir, 'GEMINI.md'))).toBe(true)
+    expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
+      headBefore,
+    )
+  })
+
   it('commits and pushes on same-repo pull_request', async () => {
     const fixture = createGitPluginWithBareRemote({ branch: 'feat/x' })
     const yamlPath = join(fixture.workdir, 'everyharness.yaml')
@@ -1944,6 +2109,7 @@ describe('mode: commit end-to-end execution with bare git remotes', () => {
     const npm = createOfflineNpmShim()
     const tempRoot = makeTempDir('eh-bump-commit-')
     const outFile = join(tempRoot, 'out.txt')
+    const summaryFile = join(tempRoot, 'summary.md')
     const streams = makeMemoryStreams()
 
     const res = await runAction({
@@ -1956,6 +2122,7 @@ describe('mode: commit end-to-end execution with bare git remotes', () => {
         RUNNER_TEMP: tempRoot,
         GITHUB_WORKSPACE: fixture.workspace,
         GITHUB_OUTPUT: outFile,
+        GITHUB_STEP_SUMMARY: summaryFile,
         GITHUB_EVENT_NAME: 'push',
         GITHUB_REF: 'refs/heads/feat/x',
         INPUT_MODE: 'commit',
@@ -1967,6 +2134,11 @@ describe('mode: commit end-to-end execution with bare git remotes', () => {
     expect(res.outputs.changed).toBe('true')
     expect(res.outputs.committed).toBe('false')
     expect(streams.getStdout()).toContain('::error')
+    expect(streams.getStdout()).toContain('npx everyharness@1.1.0 bump <version>')
+    const summary = readFileSync(summaryFile, 'utf8')
+    expect(summary).toContain('- **Remediation:** Run `npx everyharness@1.1.0 bump <version>`')
+    expect(summary).not.toContain('npx everyharness@1.1.0 generate')
+    expect(summary).not.toContain('everyharness generate')
     expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
       headBefore,
     )
@@ -2085,5 +2257,118 @@ describe('mode: commit end-to-end execution with bare git remotes', () => {
     expect(runGit(['--git-dir', fixture.bareDir, 'rev-parse', 'refs/heads/feat/x'], fixture.workspace).trim()).toBe(
       fixture.initialSha,
     )
+  })
+
+  it('skips git ls-tree when bootstrap: none yields zero executable manifest entries', async () => {
+    const fixture = createGitPluginWithBareRemote({
+      branch: 'feat/x',
+      mutateBeforeGenerate: (workdir) => {
+        const y = join(workdir, 'everyharness.yaml')
+        writeFileSync(
+          y,
+          readFileSync(y, 'utf8').replace('bootstrap:\n  skill: using-kitchen-sink', 'bootstrap: none'),
+        )
+      },
+    })
+    const yamlPath = join(fixture.workdir, 'everyharness.yaml')
+    writeFileSync(
+      yamlPath,
+      readFileSync(yamlPath, 'utf8').replace(
+        'description: Fixture plugin exercising every component type',
+        'description: No-exec description update',
+      ),
+    )
+    runGit(['add', 'everyharness.yaml'], fixture.workspace)
+    gitCommitAsTestUser(fixture.workspace, 'edit yaml with bootstrap: none')
+    runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+    const npm = createOfflineNpmShim()
+    const gitShim = createForwardingGitShim()
+    const tempRoot = makeTempDir('eh-no-exec-ls-tree-')
+    const outFile = join(tempRoot, 'out.txt')
+    const streams = makeMemoryStreams()
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${gitShim.binDir}:${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REF: 'refs/heads/feat/x',
+        INPUT_MODE: 'commit',
+        INPUT_VERSION: 'source',
+      },
+    })
+
+    expect(res.exitCode).toBe(0)
+    expect(res.outputs.committed).toBe('true')
+    const manifest = JSON.parse(readFileSync(join(fixture.workdir, MANIFEST_PATH), 'utf8')) as {
+      files: Record<string, { executable?: boolean }>
+    }
+    expect(Object.values(manifest.files).some((e) => e?.executable === true)).toBe(false)
+    const lsTreeCalls = gitShim.readCalls().filter((c) => c.args.includes('ls-tree'))
+    expect(lsTreeCalls).toEqual([])
+  })
+
+  it('scopes git ls-tree to executable paths with --literal-pathspecs and handles >1 MiB runGit output', async () => {
+    const fixture = createGitPluginWithBareRemote({
+      branch: 'feat/x',
+      subDir: 'packages/my-plugin',
+    })
+    const yamlPath = join(fixture.workdir, 'everyharness.yaml')
+    writeFileSync(
+      yamlPath,
+      readFileSync(yamlPath, 'utf8').replace(
+        'description: Fixture plugin exercising every component type',
+        'description: Scoped ls-tree and large git output',
+      ),
+    )
+    runGit(['add', 'packages/my-plugin/everyharness.yaml'], fixture.workspace)
+    gitCommitAsTestUser(fixture.workspace, 'edit monorepo yaml')
+    runGit(['push', 'origin', 'feat/x'], fixture.workspace)
+
+    const npm = createOfflineNpmShim()
+    const gitShim = createForwardingGitShim({ extraStdoutOnCommitBytes: Math.trunc(1.5 * 1024 * 1024) })
+    const tempRoot = makeTempDir('eh-scoped-ls-tree-')
+    const outFile = join(tempRoot, 'out.txt')
+    const streams = makeMemoryStreams()
+
+    const res = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${gitShim.binDir}:${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: fixture.workspace,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REF: 'refs/heads/feat/x',
+        INPUT_MODE: 'commit',
+        INPUT_VERSION: 'source',
+        'INPUT_WORKING-DIRECTORY': './packages/my-plugin/',
+      },
+    })
+
+    expect(res.exitCode).toBe(0)
+    expect(res.outputs.committed).toBe('true')
+    const lsTreeCalls = gitShim.readCalls().filter((c) => c.args.includes('ls-tree'))
+    expect(lsTreeCalls).toHaveLength(1)
+    expect(lsTreeCalls[0].args).toEqual([
+      '--literal-pathspecs',
+      'ls-tree',
+      '-r',
+      '-z',
+      'HEAD',
+      '--',
+      'packages/my-plugin/hooks/everyharness/run-hook.cmd',
+      'packages/my-plugin/hooks/everyharness/session-start',
+    ])
   })
 })
