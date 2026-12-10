@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { Command } from 'commander'
-import { generate, TOOL_VERSION } from './generate.js'
+import { generate, checkGenerate, TOOL_VERSION, type CheckGenerateResult } from './generate.js'
 import { validate } from './validate.js'
+import { runCheck } from './check.js'
+import { MANIFEST_PATH, type DriftReport } from './manifest.js'
 import { renderMatrix } from './matrix.js'
 import { init } from './init.js'
 import { importPlugin } from './import.js'
@@ -60,6 +62,35 @@ function printBump(result: BumpResult): void {
   printAudit(result.audit)
 }
 
+function printDriftErrors(drift: DriftReport): void {
+  for (const path of drift.modified) {
+    console.error(`drift: ${path} was modified after generation (regenerate, or move the change into harnesses.<name>.manifest)`)
+  }
+  for (const path of drift.missing) {
+    console.error(`drift: ${path} is recorded in the manifest but missing from disk (run \`everyharness generate\` to restore it)`)
+  }
+}
+
+function printGenerateStale(result: CheckGenerateResult): void {
+  if (result.missingManifest) {
+    console.error(`stale: missing generation manifest (${MANIFEST_PATH}) (run \`everyharness generate\`)`)
+  } else if (result.manifestMismatch) {
+    console.error(`stale: ${MANIFEST_PATH} entries do not match expected generation (run \`everyharness generate\`)`)
+  }
+  for (const path of result.added) {
+    console.error(`stale: ${path} needs to be generated (run \`everyharness generate\`)`)
+  }
+  for (const path of result.modified) {
+    console.error(`stale: ${path} is out of date (run \`everyharness generate\`)`)
+  }
+  for (const path of result.pruned) {
+    console.error(`stale: ${path} would be pruned (run \`everyharness generate\`)`)
+  }
+  if (result.readmeOutdated) {
+    console.error('stale: README.md install section is out of date (run `everyharness generate`)')
+  }
+}
+
 const program = new Command()
 
 program
@@ -97,7 +128,21 @@ program
   .description('Generate per-harness plugin files from everyharness.yaml')
   .option('--dir <path>', 'plugin root directory', '.')
   .option('--force', 'overwrite existing files not created by everyharness', false)
-  .action((opts: { dir: string; force: boolean }) => {
+  .option('--check', 'check whether generated files and manifest are up to date without writing', false)
+  .action((opts: { dir: string; force: boolean; check: boolean }) => {
+    if (opts.check && opts.force) {
+      throw new ConfigError('generate: --check and --force cannot be used together')
+    }
+    if (opts.check) {
+      const result = checkGenerate(opts.dir)
+      for (const warning of result.warnings) console.warn(`warning: ${warning}`)
+      if (!result.fresh) {
+        printGenerateStale(result)
+        process.exit(3)
+      }
+      console.log('generate --check: fresh')
+      return
+    }
     const result = generate(opts.dir, undefined, { force: opts.force })
     for (const warning of result.warnings) console.warn(`warning: ${warning}`)
     if (result.pruned.length > 0) {
@@ -116,16 +161,41 @@ program
   .option('--dir <path>', 'plugin root directory', '.')
   .action((opts: { dir: string }) => {
     const result = validate(opts.dir)
-    for (const path of result.drift.modified) {
-      console.error(`drift: ${path} was modified after generation (regenerate, or move the change into harnesses.<name>.manifest)`)
-    }
-    for (const path of result.drift.missing) {
-      console.error(`drift: ${path} is recorded in the manifest but missing from disk (run \`everyharness generate\` to restore it)`)
-    }
+    printDriftErrors(result.drift)
     for (const err of result.schemaErrors) console.error(`schema: ${err}`)
     if (!result.drift.clean) process.exit(3)
     if (result.schemaErrors.length > 0) process.exit(2)
     console.log('validate: clean')
+  })
+
+program
+  .command('check')
+  .description('Run validate, version check, and in-memory generate --check')
+  .option('--dir <path>', 'plugin root directory', '.')
+  .action((opts: { dir: string }) => {
+    const result = runCheck(opts.dir)
+    for (const warning of result.generate.warnings) console.warn(`warning: ${warning}`)
+    if (result.exitCode === 0) {
+      console.log('check: clean')
+      return
+    }
+    printDriftErrors(result.validate.drift)
+    if (result.bump.drift) {
+      for (const file of result.bump.files) {
+        if (file.version === undefined) {
+          console.error(`version: ${file.path} (${file.field}) is missing (expected ${result.bump.configVersion})`)
+        } else if (file.version !== result.bump.configVersion) {
+          console.error(
+            `version: ${file.path} (${file.field}) is ${file.version}, expected ${result.bump.configVersion} (run \`everyharness bump ${result.bump.configVersion}\`)`,
+          )
+        }
+      }
+    }
+    if (!result.generate.fresh) {
+      printGenerateStale(result.generate)
+    }
+    for (const err of result.validate.schemaErrors) console.error(`schema: ${err}`)
+    process.exit(result.exitCode)
   })
 
 program

@@ -206,4 +206,84 @@ describe('CLI end-to-end', () => {
     expect(validateResult.status).toBe(0)
     expect(validateResult.stdout).toContain('validate: clean')
   })
+
+  it('reports CLI version 1.1.0 and package lockfile versions match', () => {
+    const dir = tmpPluginDir()
+    const versionResult = runCli(['--version'], dir)
+    expect(versionResult.status).toBe(0)
+    expect(versionResult.stdout.trim()).toBe('1.1.0')
+
+    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { version: string }
+    const lock = JSON.parse(readFileSync(join(REPO_ROOT, 'package-lock.json'), 'utf8')) as {
+      version: string
+      packages: Record<string, { version?: string }>
+    }
+    expect(pkg.version).toBe('1.1.0')
+    expect(lock.version).toBe('1.1.0')
+    expect(lock.packages['']?.version).toBe('1.1.0')
+  })
+
+  it('generate --check exits 0 when fresh, 3 when stale, and 1 with --force', () => {
+    const dir = tmpPluginDir()
+    runCli(['generate'], dir)
+
+    const fresh = runCli(['generate', '--check'], dir)
+    expect(fresh.status).toBe(0)
+    expect(fresh.stdout).toContain('generate --check: fresh')
+
+    const yamlPath = join(dir, 'everyharness.yaml')
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'))
+    const beforeManifest = readFileSync(join(dir, '.everyharness', 'manifest.json'), 'utf8')
+
+    const stale = runCli(['generate', '--check'], dir)
+    expect(stale.status).toBe(3)
+    expect(stale.stderr).toContain('GEMINI.md')
+    expect(readFileSync(join(dir, '.everyharness', 'manifest.json'), 'utf8')).toBe(beforeManifest)
+
+    const conflictFlag = runCli(['generate', '--check', '--force'], dir)
+    expect(conflictFlag.status).toBe(1)
+    expect(conflictFlag.stderr).toContain('error:')
+  })
+
+  it('check exits 0 when clean, 3 on stale config edit that validate alone misses, 3 on release.json mismatch, and 2 on schema-only errors', () => {
+    const dir = tmpPluginDir()
+    runCli(['generate'], dir)
+
+    const clean = runCli(['check'], dir)
+    expect(clean.status).toBe(0)
+    expect(clean.stdout).toContain('check: clean')
+
+    // Un-regenerated everyharness.yaml edit: validate misses it (exits 0), check catches it (exits 3)
+    const dirStale = tmpPluginDir()
+    runCli(['generate'], dirStale)
+    const yamlStale = join(dirStale, 'everyharness.yaml')
+    writeFileSync(
+      yamlStale,
+      readFileSync(yamlStale, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'),
+    )
+    expect(runCli(['validate'], dirStale).status).toBe(0)
+    const staleCheck = runCli(['check'], dirStale)
+    expect(staleCheck.status).toBe(3)
+    expect(staleCheck.stderr).toContain('GEMINI.md')
+
+    // release.json version mismatch: exits 3
+    const dirBump = tmpPluginDir()
+    runCli(['generate'], dirBump)
+    writeFileSync(join(dirBump, 'release.json'), JSON.stringify({ version: '9.9.9' }) + '\n')
+    const bumpCheckRes = runCli(['check'], dirBump)
+    expect(bumpCheckRes.status).toBe(3)
+    expect(bumpCheckRes.stderr).toContain('release.json')
+
+    // Schema-only error (generated plugin.json omits required name): exits 2
+    const dirSchema = tmpPluginDir()
+    const yamlSchema = join(dirSchema, 'everyharness.yaml')
+    writeFileSync(
+      yamlSchema,
+      readFileSync(yamlSchema, 'utf8').replace('    manifest:\n', '    manifest:\n      name: null\n'),
+    )
+    runCli(['generate'], dirSchema)
+    const schemaCheck = runCli(['check'], dirSchema)
+    expect(schemaCheck.status).toBe(2)
+    expect(schemaCheck.stderr).toContain('schema:')
+  })
 })

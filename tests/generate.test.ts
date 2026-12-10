@@ -1,9 +1,12 @@
 import { describe, it, expect } from 'vitest'
-import { cpSync, mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, symlinkSync } from 'node:fs'
+import { cpSync, mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, symlinkSync, chmodSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
-import { generate, isSourcePath } from '../src/generate.js'
+import { generate, checkGenerate, isSourcePath } from '../src/generate.js'
+import { injectReadme } from '../src/docs-emit.js'
+import { buildModel } from '../src/model.js'
+import { ConfigError } from '../src/config.js'
 import { MANIFEST_PATH, checkDrift } from '../src/manifest.js'
 import type { HarnessAdapter } from '../src/adapters/index.js'
 import { opencode } from '../src/adapters/opencode.js'
@@ -430,5 +433,137 @@ describe('generate', () => {
     expect(res.warnings.join('\n')).toMatch(/disallowed path src\/index\.ts/)
     expect(res.warnings.join('\n')).toMatch(/unsafe path docs\/install\/claude-code\.md/)
     expect(typeof isSourcePath).toBe('function')
+  })
+})
+
+describe('checkGenerate', () => {
+  it('returns fresh: true on a freshly generated fixture and writes nothing', () => {
+    const dir = freshFixture()
+    generate(dir)
+    const beforeManifest = readFileSync(join(dir, MANIFEST_PATH), 'utf8')
+    const beforeReadme = readFileSync(join(dir, 'README.md'), 'utf8')
+    expect(checkGenerate(dir)).toMatchObject({
+      fresh: true,
+      missingManifest: false,
+      added: [],
+      modified: [],
+      pruned: [],
+      manifestMismatch: false,
+      readmeOutdated: false,
+    })
+    expect(readFileSync(join(dir, MANIFEST_PATH), 'utf8')).toBe(beforeManifest)
+    expect(readFileSync(join(dir, 'README.md'), 'utf8')).toBe(beforeReadme)
+  })
+
+  it('ignores a tool-version-only stamp difference when all entries and files match', () => {
+    const dir = freshFixture()
+    generate(dir)
+    const mp = join(dir, MANIFEST_PATH)
+    const m = JSON.parse(readFileSync(mp, 'utf8'))
+    m.tool = 'everyharness@1.0.0'
+    writeFileSync(mp, JSON.stringify(m, null, 2) + '\n')
+    expect(checkGenerate(dir).fresh).toBe(true)
+  })
+
+  it('detects an omitted manifest entry even when the file bytes on disk are identical', () => {
+    const dir = freshFixture()
+    generate(dir)
+    const mp = join(dir, MANIFEST_PATH)
+    const m = JSON.parse(readFileSync(mp, 'utf8'))
+    delete m.files['GEMINI.md']
+    writeFileSync(mp, JSON.stringify(m, null, 2) + '\n')
+    const res = checkGenerate(dir)
+    expect(res.fresh).toBe(false)
+    expect(res.manifestMismatch).toBe(true)
+  })
+
+  it('detects un-regenerated everyharness.yaml or SKILL.md edits and README marker staleness without mutating disk', () => {
+    const dir = freshFixture()
+    generate(dir)
+    const yamlPath = join(dir, 'everyharness.yaml')
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'))
+    const beforeManifest = readFileSync(join(dir, MANIFEST_PATH), 'utf8')
+    const beforeReadme = readFileSync(join(dir, 'README.md'), 'utf8')
+    const res = checkGenerate(dir)
+    expect(res.fresh).toBe(false)
+    expect(res.pruned).toContain('GEMINI.md')
+    expect(res.readmeOutdated).toBe(true)
+    expect(readFileSync(join(dir, MANIFEST_PATH), 'utf8')).toBe(beforeManifest)
+    expect(readFileSync(join(dir, 'README.md'), 'utf8')).toBe(beforeReadme)
+
+    const skillDir = freshFixture()
+    generate(skillDir)
+    const skillPath = join(skillDir, 'skills/greeting/SKILL.md')
+    writeFileSync(skillPath, readFileSync(skillPath, 'utf8').replace('name: greeting', 'name: greeting-renamed'))
+    const skillBeforeMuse = readFileSync(join(skillDir, '.muse-plugin/plugin.json'), 'utf8')
+    const skillRes = checkGenerate(skillDir)
+    expect(skillRes.fresh).toBe(false)
+    expect(skillRes.modified).toContain('.muse-plugin/plugin.json')
+    expect(readFileSync(join(skillDir, '.muse-plugin/plugin.json'), 'utf8')).toBe(skillBeforeMuse)
+  })
+
+  it('detects modified file bytes, missing generated files, missing manifest, and POSIX exec-bit drift', () => {
+    const dir = freshFixture()
+    generate(dir)
+    writeFileSync(join(dir, 'GEMINI.md'), 'hand-edited\n')
+    let res = checkGenerate(dir)
+    expect(res.fresh).toBe(false)
+    expect(res.modified).toContain('GEMINI.md')
+
+    generate(dir)
+    rmSync(join(dir, 'GEMINI.md'))
+    res = checkGenerate(dir)
+    expect(res.fresh).toBe(false)
+    expect(res.added).toContain('GEMINI.md')
+
+    generate(dir)
+    chmodSync(join(dir, 'hooks/everyharness/session-start'), 0o644)
+    res = checkGenerate(dir)
+    expect(res.fresh).toBe(false)
+    expect(res.modified).toContain('hooks/everyharness/session-start')
+    expect(checkGenerate(dir, undefined, { checkExecBit: false }).fresh).toBe(true)
+
+    rmSync(join(dir, MANIFEST_PATH))
+    res = checkGenerate(dir)
+    expect(res.fresh).toBe(false)
+    expect(res.missingManifest).toBe(true)
+  })
+
+  it('injectReadme supports dryRun without writing README.md', () => {
+    const dir = freshFixture()
+    const model = buildModel(dir)
+    const before = readFileSync(join(dir, 'README.md'), 'utf8')
+    const res = injectReadme(dir, model, [opencode], { dryRun: true })
+    expect(res).toEqual({ injected: true })
+    expect(readFileSync(join(dir, 'README.md'), 'utf8')).toBe(before)
+  })
+
+  it('throws ConfigError when an unowned conflicting file exists on disk', () => {
+    const dir = freshFixture()
+    writeFileSync(join(dir, 'GEMINI.md'), 'hand-written\n')
+    expect(() => checkGenerate(dir)).toThrow(ConfigError)
+  })
+
+  it('throws ConfigError on corrupt manifest JSON or disallowed manifest entries or symlink escapes', () => {
+    const dir = freshFixture()
+    generate(dir)
+    writeFileSync(join(dir, MANIFEST_PATH), 'not json')
+    expect(() => checkGenerate(dir)).toThrow(ConfigError)
+
+    const dir2 = freshFixture()
+    generate(dir2)
+    const mp = join(dir2, MANIFEST_PATH)
+    const m = JSON.parse(readFileSync(mp, 'utf8'))
+    m.files['src/index.ts'] = { sha256: '0'.repeat(64) }
+    writeFileSync(mp, JSON.stringify(m))
+    expect(() => checkGenerate(dir2)).toThrow(ConfigError)
+
+    const dir3 = freshFixture()
+    generate(dir3)
+    const outside = mkdtempSync(join(tmpdir(), 'eh-chk-out-'))
+    writeFileSync(join(outside, 'secret.txt'), 'secret')
+    rmSync(join(dir3, 'GEMINI.md'))
+    symlinkSync(join(outside, 'secret.txt'), join(dir3, 'GEMINI.md'))
+    expect(() => checkGenerate(dir3)).toThrow(ConfigError)
   })
 })

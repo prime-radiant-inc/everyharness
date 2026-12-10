@@ -1,8 +1,10 @@
 import { rmSync, rmdirSync, readdirSync, readFileSync, existsSync, statSync, lstatSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { buildModel } from './model.js'
+import { buildModel, type PluginModel } from './model.js'
 import { assertContainedPath, writeFileSet, type FileSet, type GeneratedFile } from './fileset.js'
 import {
+  MANIFEST_PATH,
+  buildManifest,
   isAllowedOutputPath,
   saveManifest,
   loadManifest,
@@ -14,7 +16,7 @@ import { adapters, type HarnessAdapter } from './adapters/index.js'
 import { emitDocs, injectReadme } from './docs-emit.js'
 import { ConfigError, type EveryharnessConfig } from './config.js'
 
-export const TOOL_VERSION = '1.0.0'
+export const TOOL_VERSION = '1.1.0'
 
 export interface GenerateResult {
   files: FileSet
@@ -66,11 +68,25 @@ function mergeFiles(
   }
 }
 
-export function generate(
-  root: string,
-  adapterList: HarnessAdapter[] = adapters,
-  opts: { force?: boolean } = {},
-): GenerateResult {
+export interface CheckGenerateResult {
+  fresh: boolean
+  missingManifest: boolean
+  added: string[]
+  modified: string[]
+  pruned: string[]
+  manifestMismatch: boolean
+  readmeOutdated: boolean
+  warnings: string[]
+}
+
+interface ComputedGeneration {
+  model: PluginModel
+  active: HarnessAdapter[]
+  files: FileSet
+  warnings: string[]
+}
+
+function computeGeneration(root: string, adapterList: HarnessAdapter[]): ComputedGeneration {
   const model = buildModel(root)
   const excluded = new Set(model.config.harnesses.exclude)
   const active = adapterList.filter((a) => !excluded.has(a.name))
@@ -84,6 +100,111 @@ export function generate(
   }
   mergeFiles(byPath, 'docs', emitDocs(model, active), model.config)
   const files: FileSet = [...byPath.values()].map((v) => v.file)
+  return { model, active, files, warnings }
+}
+
+function warnStrayMcpJson(
+  root: string,
+  config: EveryharnessConfig,
+  files: FileSet,
+  ownedFiles: Record<string, ManifestEntry>,
+  hasPrior: boolean,
+  warnings: string[],
+): void {
+  // A plain `mcp.json` at the plugin root is the Agent Plugins 1.0 on-disk
+  // name, not everyharness's MCP source default (`.mcp.json`). If one is
+  // sitting there unrecognized — not something an adapter emitted this run,
+  // and not already known from a prior generation (in which case it's either
+  // legitimately ours or about to be pruned as stale below) — it's very
+  // likely a misnamed source config the user meant to write to `.mcp.json`.
+  // Only applies when the user hasn't customized components.mcp away from
+  // that default; an explicit `components.mcp: mcp.json` means this path IS
+  // the intended source, not a stray file.
+  if (config.components.mcp !== '.mcp.json') return
+  const strayAbs = resolve(root, 'mcp.json')
+  const inNewFiles = files.some((f) => f.path === 'mcp.json')
+  const inPriorManifest = hasPrior && Object.prototype.hasOwnProperty.call(ownedFiles, 'mcp.json')
+  if (
+    !inNewFiles &&
+    !inPriorManifest &&
+    existsSync(strayAbs) &&
+    !lstatSync(strayAbs).isSymbolicLink() &&
+    statSync(strayAbs).isFile()
+  ) {
+    warnings.push(
+      'found mcp.json at the plugin root; the source MCP default is .mcp.json — rename it if it is your MCP config',
+    )
+  }
+}
+
+function checkUnownedConflicts(
+  root: string,
+  files: FileSet,
+  ownedFiles: Record<string, ManifestEntry>,
+  force = false,
+): void {
+  // Refuse to clobber files that already exist on disk but weren't produced by a
+  // prior everyharness run — e.g. a hand-written GEMINI.md dropped in before the
+  // first `generate`. A file absent from the prior manifest (or with no prior
+  // manifest at all) is only a conflict if its content actually differs from what
+  // we're about to write; byte-identical files are left alone so a first run
+  // right after cloning a repo that already contains generated output succeeds.
+  // Note: when the manifest is unreadable, prior is undefined here too, so every
+  // pre-existing generated file looks "not created by everyharness" to the check
+  // below. Its byte-identical allowance still lets unchanged files pass without
+  // --force; files that actually differ correctly require --force, since we can
+  // no longer tell "known-generated but hand-edited" apart from "genuinely
+  // user-authored" once the manifest recording that is gone.
+  const conflicts: string[] = []
+  for (const file of files) {
+    const abs = assertContainedPath(root, file.path)
+    if (force) continue
+    if (!existsSync(abs)) continue
+    if (Object.prototype.hasOwnProperty.call(ownedFiles, file.path)) continue
+    if (readFileSync(abs, 'utf8') === file.content) continue
+    conflicts.push(file.path)
+  }
+  if (conflicts.length > 0) {
+    // package.json is npm-standard, hand-authored territory for most
+    // projects, and everyharness doesn't merge into it -- generate() only
+    // ever emits a full replacement (opencode/pi's nodePackageManifest).
+    // Point the user at the two actual ways out instead of leaving them to
+    // guess why --force means "lose your package.json".
+    const packageJsonNote = conflicts.includes('package.json')
+      ? ' — note: package.json merging is not yet supported; either exclude the opencode and pi adapters (harnesses.exclude) or move your package.json fields into the generated one manually. --force will REPLACE your package.json entirely.'
+      : ''
+    throw new ConfigError(
+      `refusing to overwrite existing file(s) not created by everyharness: ${conflicts.join(', ')} (re-run with --force to overwrite)${packageJsonNote}`,
+    )
+  }
+}
+
+function manifestFilesEqual(
+  actual: Record<string, ManifestEntry>,
+  expected: Record<string, ManifestEntry>,
+): boolean {
+  const actualKeys = Object.keys(actual)
+  const expectedKeys = Object.keys(expected)
+  if (actualKeys.length !== expectedKeys.length) return false
+  for (const path of expectedKeys) {
+    if (!Object.prototype.hasOwnProperty.call(actual, path)) return false
+    const a = actual[path] as unknown
+    const e = expected[path]
+    if (typeof a !== 'object' || a === null || Array.isArray(a)) return false
+    const rec = a as Record<string, unknown>
+    if (rec.sha256 !== e.sha256) return false
+    if (rec.executable !== e.executable) return false
+    if (Object.keys(rec).length !== Object.keys(e).length) return false
+  }
+  return true
+}
+
+export function generate(
+  root: string,
+  adapterList: HarnessAdapter[] = adapters,
+  opts: { force?: boolean } = {},
+): GenerateResult {
+  const { model, active, files, warnings } = computeGeneration(root, adapterList)
 
   // A corrupt manifest shouldn't dead-end generate the way it does validate:
   // recover by treating this run as if there were no prior manifest at all, and
@@ -118,66 +239,8 @@ export function generate(
     }
   }
 
-  // A plain `mcp.json` at the plugin root is the Agent Plugins 1.0 on-disk
-  // name, not everyharness's MCP source default (`.mcp.json`). If one is
-  // sitting there unrecognized — not something an adapter emitted this run,
-  // and not already known from a prior generation (in which case it's either
-  // legitimately ours or about to be pruned as stale below) — it's very
-  // likely a misnamed source config the user meant to write to `.mcp.json`.
-  // Only applies when the user hasn't customized components.mcp away from
-  // that default; an explicit `components.mcp: mcp.json` means this path IS
-  // the intended source, not a stray file.
-  if (model.config.components.mcp === '.mcp.json') {
-    const strayAbs = resolve(root, 'mcp.json')
-    const inNewFiles = files.some((f) => f.path === 'mcp.json')
-    const inPriorManifest =
-      prior !== undefined && Object.prototype.hasOwnProperty.call(trustedPriorFiles, 'mcp.json')
-    if (
-      !inNewFiles &&
-      !inPriorManifest &&
-      existsSync(strayAbs) &&
-      !lstatSync(strayAbs).isSymbolicLink() &&
-      statSync(strayAbs).isFile()
-    ) {
-      warnings.push(
-        'found mcp.json at the plugin root; the source MCP default is .mcp.json — rename it if it is your MCP config',
-      )
-    }
-  }
-
-  // Refuse to clobber files that already exist on disk but weren't produced by a
-  // prior everyharness run — e.g. a hand-written GEMINI.md dropped in before the
-  // first `generate`. A file absent from the prior manifest (or with no prior
-  // manifest at all) is only a conflict if its content actually differs from what
-  // we're about to write; byte-identical files are left alone so a first run
-  // right after cloning a repo that already contains generated output succeeds.
-  // Note: when the manifest is unreadable, prior is undefined here too, so every
-  // pre-existing generated file looks "not created by everyharness" to the check
-  // below. Its byte-identical allowance still lets unchanged files pass without
-  // --force; files that actually differ correctly require --force, since we can
-  // no longer tell "known-generated but hand-edited" apart from "genuinely
-  // user-authored" once the manifest recording that is gone.
-  const conflicts: string[] = []
-  for (const file of files) {
-    const abs = assertContainedPath(root, file.path)
-    if (!existsSync(abs)) continue
-    if (Object.prototype.hasOwnProperty.call(trustedPriorFiles, file.path)) continue
-    if (readFileSync(abs, 'utf8') === file.content) continue
-    conflicts.push(file.path)
-  }
-  if (conflicts.length > 0 && !opts.force) {
-    // package.json is npm-standard, hand-authored territory for most
-    // projects, and everyharness doesn't merge into it -- generate() only
-    // ever emits a full replacement (opencode/pi's nodePackageManifest).
-    // Point the user at the two actual ways out instead of leaving them to
-    // guess why --force means "lose your package.json".
-    const packageJsonNote = conflicts.includes('package.json')
-      ? ' — note: package.json merging is not yet supported; either exclude the opencode and pi adapters (harnesses.exclude) or move your package.json fields into the generated one manually. --force will REPLACE your package.json entirely.'
-      : ''
-    throw new ConfigError(
-      `refusing to overwrite existing file(s) not created by everyharness: ${conflicts.join(', ')} (re-run with --force to overwrite)${packageJsonNote}`,
-    )
-  }
+  warnStrayMcpJson(root, model.config, files, trustedPriorFiles, prior !== undefined, warnings)
+  checkUnownedConflicts(root, files, trustedPriorFiles, Boolean(opts.force))
 
   const pruned: string[] = []
   if (prior) {
@@ -216,4 +279,93 @@ export function generate(
   if (readme.warning) warnings.push(readme.warning)
 
   return { files, warnings, adaptersRun: active.map((a) => a.name), pruned, readmeInjected: readme.injected }
+}
+
+export function checkGenerate(
+  root: string,
+  adapterList: HarnessAdapter[] = adapters,
+  opts: { checkExecBit?: boolean } = {},
+): CheckGenerateResult {
+  const checkExecBit = opts.checkExecBit ?? process.platform !== 'win32'
+  const { model, active, files, warnings } = computeGeneration(root, adapterList)
+
+  const prior = loadManifest(root)
+  const enforceOutputNamespace = adapterList === adapters
+  const trustedPriorFiles: Record<string, ManifestEntry> = Object.create(null)
+  if (prior) {
+    for (const [path, entry] of Object.entries(prior.files)) {
+      assertContainedPath(root, path)
+      if (isSourcePath(path, model.config) || (enforceOutputNamespace && !isAllowedOutputPath(path))) {
+        throw new ConfigError(`${MANIFEST_PATH} contains disallowed path: ${path}`)
+      }
+      trustedPriorFiles[path] = entry
+    }
+  }
+
+  warnStrayMcpJson(root, model.config, files, trustedPriorFiles, prior !== undefined, warnings)
+  checkUnownedConflicts(root, files, trustedPriorFiles)
+
+  const expected = buildManifest(files, TOOL_VERSION)
+  const missingManifest = prior === undefined
+  const manifestMismatch =
+    prior !== undefined &&
+    (prior.schema !== expected.schema || !manifestFilesEqual(prior.files, expected.files))
+
+  const added: string[] = []
+  const modified: string[] = []
+  for (const file of files) {
+    const abs = assertContainedPath(root, file.path)
+    if (!existsSync(abs)) {
+      added.push(file.path)
+      continue
+    }
+    const expectedEntry = expected.files[file.path]
+    const diskSha = sha256(readFileSync(abs, 'utf8'))
+    const diskExec = (statSync(abs).mode & 0o111) !== 0
+    if (diskSha !== expectedEntry.sha256 || (checkExecBit && diskExec !== Boolean(expectedEntry.executable))) {
+      modified.push(file.path)
+    }
+  }
+
+  const pruned: string[] = []
+  if (prior) {
+    const newPaths = new Set(files.map((f) => f.path))
+    for (const [path, entry] of Object.entries(trustedPriorFiles)) {
+      if (newPaths.has(path)) continue
+      const abs = assertContainedPath(root, path)
+      if (!existsSync(abs)) continue
+      if (sha256(readFileSync(abs, 'utf8')) === entry.sha256) {
+        pruned.push(path)
+      } else {
+        warnings.push(`stale generated file ${path} was hand-modified; delete it or move changes into everyharness.yaml`)
+      }
+    }
+  }
+
+  added.sort()
+  modified.sort()
+  pruned.sort()
+
+  const readme = injectReadme(root, model, active, { dryRun: true })
+  if (readme.warning) warnings.push(readme.warning)
+  const readmeOutdated = readme.injected
+
+  const fresh =
+    !missingManifest &&
+    !manifestMismatch &&
+    added.length === 0 &&
+    modified.length === 0 &&
+    pruned.length === 0 &&
+    !readmeOutdated
+
+  return {
+    fresh,
+    missingManifest,
+    added,
+    modified,
+    pruned,
+    manifestMismatch,
+    readmeOutdated,
+    warnings,
+  }
 }
