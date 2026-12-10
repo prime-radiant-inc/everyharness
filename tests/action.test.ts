@@ -973,4 +973,39 @@ describe('mode: check end-to-end execution', () => {
       'resolved-version',
     ])
   })
+
+  it('emits ::error on file=README.md (not "README.md install section") when README.md install markers are stale', async () => {
+    const { workspace, workdir } = createCleanGeneratedRepo('packages/my-plugin')
+    writeFileSync(
+      join(workdir, 'README.md'),
+      '# kitchen-sink\n\n<!-- everyharness:install:start -->\nstale install content\n<!-- everyharness:install:end -->\n',
+    )
+
+    const npm = createOfflineNpmShim()
+    const tempRoot = makeTempDir('eh-readme-stale-')
+    const outFile = join(tempRoot, 'github-output.txt')
+    const streams = makeMemoryStreams()
+
+    const result = await runAction({
+      platform: 'linux',
+      actionRoot: REPO_ROOT,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      env: {
+        PATH: `${npm.binDir}:${process.env.PATH}`,
+        RUNNER_TEMP: tempRoot,
+        GITHUB_WORKSPACE: workspace,
+        GITHUB_OUTPUT: outFile,
+        INPUT_MODE: 'check',
+        INPUT_VERSION: 'source',
+        'INPUT_WORKING-DIRECTORY': 'packages/my-plugin',
+      },
+    })
+
+    expect(result.exitCode).toBe(3)
+    expect(result.outputs.changed).toBe('true')
+    const out = streams.getStdout()
+    expect(out).toContain('::error file=packages/my-plugin/README.md,title=Outdated README install section::')
+    expect(out).not.toContain('README.md install section,')
+  })
 })

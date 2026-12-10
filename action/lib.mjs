@@ -515,9 +515,9 @@ function parseCheckDiagnosticLine(line, workdirRel) {
     const patterns = [
       { re: /^(.+?) entries do not match expected generation/, title: 'Stale generation manifest' },
       { re: /^(.+?) needs to be generated/, title: 'Missing generated file' },
+      { re: /^(README\.md) install section is out of date/, title: 'Outdated README install section' },
       { re: /^(.+?) is out of date/, title: 'Outdated generated file' },
       { re: /^(.+?) would be pruned/, title: 'Stale generated file' },
-      { re: /^(README\.md) install section is out of date/, title: 'Outdated README install section' },
     ]
     for (const p of patterns) {
       const m = p.re.exec(rest)
