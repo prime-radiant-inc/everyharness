@@ -3,7 +3,7 @@ name: Release
 # Push a `vX.Y.Z` tag on a commit on main to publish to npm. The version comes from
 # package.json (and TOOL_VERSION in src/generate.ts); the guards below fail the run if the
 # tag disagrees with either, or if the tagged commit isn't on main. Stable `vX.Y.Z` releases
-# also monotonically fast-forward the corresponding major tag (e.g. `v1`).
+# also update the corresponding major tag (e.g. `v1`).
 on:
   push:
     tags: ["v*.*.*"]
