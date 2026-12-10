@@ -1,7 +1,7 @@
 # everyharness
 
 > [!NOTE]
-> **v1.0.0.** The v1 feature set is complete: eleven harness adapters, init/import, generated install docs, and container-backed install checks. The `everyharness.yaml` schema and the generation-manifest format are stable as of 1.0. Not yet published to npm; install is clone-and-build (see [docs/BROCHURE.md](docs/BROCHURE.md), Getting started).
+> **v1.1.0.** `everyharness` is published on npm (`npx everyharness`). The `everyharness.yaml` schema and generation-manifest format remain stable across 1.x. In CI, `everyharness check` catches config, schema, release-version, and generation-freshness drift in one command, and `uses: prime-radiant-inc/everyharness@v1` runs it as a zero-dependency GitHub Action (see [docs/BROCHURE.md](docs/BROCHURE.md) for background).
 
 Generate a coding-agent plugin for every harness from one config file.
 
@@ -12,23 +12,139 @@ The goal: one `everyharness.yaml` as the source of truth, with
 docs, and tests for every supported coding-agent harness (Claude Code, Codex,
 Gemini CLI, Cursor, Copilot CLI, OpenCode, Pi, Kimi Code, Hermes, Devin CLI,
 Factory Droid, Grok Build CLI, Antigravity). Generated files are committed;
-`everyharness validate` catches drift in CI.
+`everyharness check` catches drift in CI.
 
 ## Usage
 
 ```bash
-npx everyharness init       # scaffold a new plugin
-npx everyharness import     # convert an existing Claude-format plugin
-npx everyharness generate   # emit per-harness files from everyharness.yaml
-npx everyharness validate   # drift + schema checks (exit 1 = config error, 3 = drift, 2 = schema)
-npx everyharness matrix     # component-support matrix
-npx everyharness test       # container-backed offline install checks (needs docker; exit 2 = failed checks)
-npx everyharness bump 1.2.3 # set the version everywhere + regenerate (also --check / --audit; reads release:)
+npx everyharness init              # scaffold a new plugin
+npx everyharness import            # convert an existing Claude-format plugin
+npx everyharness generate          # emit per-harness files from everyharness.yaml
+npx everyharness generate --check  # verify generated files and manifest are up to date without writing (exit 3 = stale)
+npx everyharness validate          # manifest drift + schema checks (exit 1 = config error, 3 = drift, 2 = schema)
+npx everyharness check             # validate + bump --check + generate --check in one CI gate (exit 1 = config, 3 = drift/stale, 2 = schema)
+npx everyharness matrix            # component-support matrix
+npx everyharness test              # container-backed offline install checks (needs docker; exit 2 = failed checks)
+npx everyharness bump 1.2.3        # set the version everywhere + regenerate (also --check / --audit; reads release:)
 ```
 
 `everyharness test` runs two offline tiers inside the container: first it parses every generated harness manifest and confirms referenced paths exist, then it performs a **real install** of the plugin into each harness CLI (claude, codex, gemini, opencode, grok, droid, hermes, copilot, pi) and asserts the CLI actually enumerates the plugin's skills — the check that catches a manifest that parses but is wired to the wrong place. Harnesses with no offline enumeration path (kimi, cursor, devin) are reported as `skip`. It pulls ghcr.io/prime-radiant-inc/everyharness-container on first use (large image, ~15GB, linux/amd64) — prefetch with `docker pull` if you want progress control.
 
 **Current status: generation works via 11 adapters covering 12 harnesses (Antigravity, the 13th on the goal list, is still roadmap); `init` scaffolds, `import` converts Claude-format plugins, every generation emits install docs + a support matrix, and `everyharness test` runs offline manifest checks plus real per-harness install + skill-enumeration checks for all harnesses inside the shared container image (ghcr.io/prime-radiant-inc/everyharness-container). The superpowers dogfood test regenerates all eight of superpowers' hand-maintained manifests, semantically identical (JSON key order and formatting are explicitly not compared).**
+
+## Continuous Integration
+
+Keep generated files synchronized on every PR and push using the zero-dependency Node 24 GitHub Action (`uses: prime-radiant-inc/everyharness@v1`), or run `npx everyharness@1 check` directly.
+
+> [!NOTE]
+> **Supported runners:** The GitHub Action v1 supports **Linux and macOS runners only** (`ubuntu-latest` or `macos-latest`). Windows (`win32`) exits `1` because `core.autocrlf` and dropped `100755` executable bits break manifest fidelity. Both `git` and `npm` must be on `PATH` (preinstalled on GitHub-hosted runners; self-hosted runners should add `actions/setup-node` first).
+
+### Read-Only Gate (`mode: check`, recommended)
+
+Use `mode: check` (the default) on pull requests and merge queues to fail fast when `everyharness.yaml`, skills, release versions, or generated manifests fall out of sync:
+
+```yaml
+name: everyharness
+on:
+  pull_request: {}
+  merge_group: {}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: prime-radiant-inc/everyharness@v1
+```
+
+**Pinning the Action:** `@v1` tracks the latest stable `v1.x.y` release. For strict supply-chain pinning, pin `@v1.1.0` or `@<commit-sha>` and keep it current with Dependabot (`github-actions`). Commit-SHA pinners who want lockfile-verified builds from the Action checkout itself can set `version: source`. If `.everyharness/manifest.json` records a CLI newer than the resolved CLI (`>= 1.1.0`), the Action exits `1` rather than downgrading outputs.
+
+### Auto-Regenerate on Branch Pushes (`mode: commit`)
+
+Use `mode: commit` on non-`main` branch pushes when contributors edit `everyharness.yaml` or Markdown skills without Node installed locally:
+
+```yaml
+name: everyharness-autocommit
+on:
+  push:
+    branches:
+      - "**"
+      - "!main"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: everyharness-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  regenerate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        # To trigger CI checks on bot commits, pass a PAT or GitHub App token:
+        # with:
+        #   token: ${{ secrets.EVERYHARNESS_BOT_TOKEN }}
+      - uses: prime-radiant-inc/everyharness@v1
+        with:
+          mode: commit
+```
+
+> [!IMPORTANT]
+> **`GITHUB_TOKEN` pushes do not trigger CI checks.** By GitHub Actions design, commits pushed with the default `GITHUB_TOKEN` never trigger `push` workflows and leave `pull_request` workflows awaiting maintainer approval. If your repository requires CI checks to run on auto-generated commits before merge, pass a fine-grained PAT or GitHub App token to `actions/checkout`'s `token:` input and pair it with a `mode: check` workflow on `pull_request` and `merge_group`.
+
+`mode: commit` enforces strict safety preconditions before modifying or pushing files:
+- Refuses `pull_request_target` (`exit 1`) and falls back to read-only `mode: check` (`committed: 'false'`) on `merge_group` and fork `pull_request` events.
+- Requires an attached branch matching the triggering ref, an empty repo-wide git index, and a clean `working-directory`.
+- Stages only manifest-tracked, pruned, and `README.md` marker paths, asserts `100755` modes in the git tree, and pushes with `--force-with-lease`.
+- **Conflict recovery (`drift: overwrite`):** By default (`drift: fail`), `mode: commit` aborts (`exit 3`) if generated files were edited by hand or modified during a merge conflict. Re-running with `drift: overwrite` regenerates over manifest-tracked files without passing `--force` over unowned files.
+
+### Plain CLI Alternative (`npx everyharness@1 check`)
+
+If your team avoids third-party GitHub Actions, run the CLI directly with `actions/checkout` and `actions/setup-node`:
+
+```yaml
+name: everyharness
+on:
+  pull_request: {}
+  merge_group: {}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - run: npx everyharness@1 check
+```
+
+### Action Inputs and Outputs
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `mode` | `check` | `'check'` (read-only gate) or `'commit'` (regenerate and push with `--force-with-lease`). |
+| `version` | `''` | CLI version (`>= 1.1.0`): Action version from npm (`''`, falling back to `source` only if unpublished), `'manifest'`, `'source'`, or an explicit npm semver/dist-tag. |
+| `drift` | `fail` | Pre-generate drift behavior in `mode: commit`: `'fail'` or `'overwrite'`. Rejected (`exit 1`) in `mode: check`. |
+| `working-directory` | `.` | Plugin root directory relative to `$GITHUB_WORKSPACE` (verified inside workspace and git root). |
+| `commit-message` | `chore: regenerate everyharness files` | Commit message subject used in `mode: commit`. |
+
+All outputs are written to `$GITHUB_OUTPUT` on every exit path:
+
+| Output | Description |
+| --- | --- |
+| `changed` | `'true'` if generated files drifted or changed, else `'false'`. |
+| `committed` | `'true'` if a commit was pushed in `mode: commit`, else `'false'`. |
+| `commit-sha` | 40-character SHA of the pushed commit when `committed` is `'true'`, else `''`. |
+| `resolved-version` | Resolved CLI semver (e.g. `'1.1.0'`) or `'source@<version>'`, else `''` on early failure. |
 
 ## Configuration
 

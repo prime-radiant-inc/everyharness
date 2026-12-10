@@ -2,14 +2,14 @@ name: Release
 
 # Push a `vX.Y.Z` tag on a commit on main to publish to npm. The version comes from
 # package.json (and TOOL_VERSION in src/generate.ts); the guards below fail the run if the
-# tag disagrees with either, or if the tagged commit isn't on main.
+# tag disagrees with either, or if the tagged commit isn't on main. Stable `vX.Y.Z` releases
+# also monotonically fast-forward the corresponding major tag (e.g. `v1`).
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*.*.*"]
 
 permissions:
   contents: read
-  id-token: write # OIDC for npm trusted publishing + provenance
 
 concurrency:
   group: release-${{ github.ref }}
@@ -18,6 +18,9 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # OIDC for npm trusted publishing + provenance
     steps:
       - uses: actions/checkout@v6
         with:
@@ -59,3 +62,124 @@ jobs:
           else
             npm publish --tag "$DIST_TAG"
           fi
+
+  major-tag:
+    runs-on: ubuntu-24.04
+    needs: publish
+    if: "!contains(github.ref_name, '-')"
+    permissions:
+      contents: write
+    concurrency:
+      group: release-major-tag
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - name: Fetch tags
+        run: git fetch --tags --force origin
+      - name: Guard action.yml and verify monotonic major tag
+        id: check-major
+        run: |
+          if [ ! -f action.yml ]; then
+            echo "::error::action.yml missing at $GITHUB_SHA; refusing to update major tag"
+            exit 1
+          fi
+          node --input-type=module - <<'EOF'
+          import { execFileSync } from 'node:child_process'
+          import { appendFileSync } from 'node:fs'
+          import { compareSemver, parseSemver } from './action/lib.mjs'
+
+          const refName = process.env.GITHUB_REF_NAME ?? ''
+          if (!refName.startsWith('v')) {
+            console.log(`::error::Expected v-prefixed tag, got ${JSON.stringify(refName)}`)
+            process.exit(1)
+          }
+          const version = refName.slice(1)
+          const parsed = parseSemver(version)
+          if (!parsed) {
+            console.log(`::error::Tag ${JSON.stringify(refName)} is not valid SemVer 2.0.0`)
+            process.exit(1)
+          }
+          const majorTag = `v${parsed.major}`
+          const writeOutput = (k, v) => {
+            if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${k}=${v}\n`)
+          }
+
+          if (parsed.prerelease.length > 0) {
+            console.log(`::notice::Skipping ${majorTag} update for prerelease tag ${refName}`)
+            writeOutput('should_update', 'false')
+            writeOutput('major_tag', majorTag)
+            process.exit(0)
+          }
+
+          const tagListRaw = execFileSync('git', ['tag', '-l', `${majorTag}.*.*`], { encoding: 'utf8' })
+          let highestNewer = null
+          for (const tag of tagListRaw.split(/\r?\n/)) {
+            const t = tag.trim()
+            if (!t || !t.startsWith('v')) continue
+            const p = parseSemver(t.slice(1))
+            if (!p || p.major !== parsed.major || p.prerelease.length > 0) continue
+            if (compareSemver(p, parsed) > 0) {
+              if (!highestNewer || compareSemver(p, highestNewer) > 0) highestNewer = p
+            }
+          }
+          if (highestNewer) {
+            console.log(
+              `::notice::Skipping ${majorTag} update: newer stable tag v${highestNewer.raw} already exists (re-running ${refName})`,
+            )
+            writeOutput('should_update', 'false')
+            writeOutput('major_tag', majorTag)
+            process.exit(0)
+          }
+
+          let hasMajorTag = false
+          try {
+            execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${majorTag}^{commit}`], {
+              stdio: 'ignore',
+            })
+            hasMajorTag = true
+          } catch {
+            hasMajorTag = false
+          }
+          if (hasMajorTag) {
+            let targetPkgRaw = ''
+            try {
+              targetPkgRaw = execFileSync('git', ['show', `refs/tags/${majorTag}:package.json`], { encoding: 'utf8' })
+            } catch {
+              targetPkgRaw = ''
+            }
+            if (targetPkgRaw) {
+              let targetVer = ''
+              try {
+                targetVer = String(JSON.parse(targetPkgRaw).version ?? '')
+              } catch {
+                targetVer = ''
+              }
+              const targetParsed = parseSemver(targetVer)
+              if (targetParsed && compareSemver(targetParsed, parsed) > 0) {
+                console.log(
+                  `::notice::Skipping ${majorTag} update: refs/tags/${majorTag} already points to newer package version ${targetVer} (re-running ${refName})`,
+                )
+                writeOutput('should_update', 'false')
+                writeOutput('major_tag', majorTag)
+                process.exit(0)
+              }
+            }
+          }
+
+          writeOutput('should_update', 'true')
+          writeOutput('major_tag', majorTag)
+          EOF
+      - name: Update and push major tag
+        if: steps.check-major.outputs.should_update == 'true'
+        env:
+          MAJOR: ${{ steps.check-major.outputs.major_tag }}
+        run: |
+          GIT_COMMITTER_NAME="github-actions[bot]" \
+          GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+            git tag -fa "$MAJOR" -m "Release $GITHUB_REF_NAME" "$GITHUB_SHA"
+          git push --force origin "refs/tags/$MAJOR"

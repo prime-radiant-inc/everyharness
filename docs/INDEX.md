@@ -10,7 +10,7 @@ machine-maintained; edit rows, never the sentinels.
 <!-- doc-index:begin -->
 | Doc | What | Reader | Class | Owns |
 | --- | --- | --- | --- | --- |
-| `README.md` | usage, config reference (`everyharness.yaml`), CLI commands | user+adopter | evergreen | src/cli.ts, src/config.ts, src/bump.ts, src/validate.ts, src/test-command.ts, checks/run-checks.sh, schemas/** |
+| `README.md` | usage, CI workflows, config reference (`everyharness.yaml`), CLI commands | user+adopter | evergreen | src/cli.ts, src/config.ts, src/bump.ts, src/validate.ts, src/check.ts, src/test-command.ts, checks/run-checks.sh, schemas/**, action.yml, action/** |
 | `docs/BROCHURE.md` | what everyharness is and who it's for | adopter | evergreen | src/adapters/**, src/cli.ts, src/generate.ts, src/manifest.ts, src/validate.ts, src/init.ts, src/import.ts, src/bump.ts, src/docs-emit.ts, src/bootstrap/generated.ts, checks/run-checks.sh, tests/dogfood.test.ts |
 | `docs/superpowers/specs/2026-08-10-everyharness-design.md` | design spec | — | point-in-time | — |
 | `docs/superpowers/plans/2026-08-10-everyharness-core.md` | plan | — | point-in-time | — |
@@ -28,6 +28,8 @@ machine-maintained; edit rows, never the sentinels.
 | `docs/superpowers/plans/2026-08-12-publishable-marketplace.md` | plan | — | point-in-time | — |
 | `docs/superpowers/plans/2026-08-12-respect-user-hooks.md` | plan | — | point-in-time | — |
 | `docs/superpowers/plans/2026-08-12-validate-loads-config.md` | plan | — | point-in-time | — |
+| `docs/superpowers/specs/2026-12-10-github-action-design.md` | design spec | — | point-in-time | — |
+| `docs/superpowers/plans/2026-12-10-github-action.md` | plan | — | point-in-time | — |
 <!-- doc-index:end -->
 
 <!-- Decided gaps: no DICTIONARY.md yet (voice comes from the publication-writer
