@@ -1,11 +1,11 @@
 name: everyharness
-description: Validate multi-harness coding-agent plugin files from everyharness.yaml
+description: Validate or auto-regenerate multi-harness coding-agent plugin files from everyharness.yaml
 branding:
   icon: layers
   color: blue
 inputs:
   mode:
-    description: "Execution mode: 'check' (read-only gate)"
+    description: "Execution mode: 'check' (read-only gate) or 'commit' (regenerate and push)"
     required: false
     default: check
   version:
@@ -16,9 +16,17 @@ inputs:
     description: "Plugin root directory relative to the repository workspace"
     required: false
     default: '.'
+  commit-message:
+    description: "Commit message subject used in mode=commit"
+    required: false
+    default: 'chore: regenerate everyharness files'
 outputs:
   changed:
     description: "'true' if generated files drifted or changed, else 'false'"
+  committed:
+    description: "'true' if a commit was pushed in mode=commit, else 'false'"
+  commit-sha:
+    description: "40-character SHA of the pushed commit when committed is true, else ''"
   resolved-version:
     description: "Resolved CLI semver, else ''"
 runs:

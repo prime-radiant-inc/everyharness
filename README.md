@@ -59,6 +59,41 @@ jobs:
 
 `@v1` tracks the latest stable `v1.x.y` release. By default (`version: ''`), the Action installs the matching `everyharness` CLI version from npm; pass `version: '1.1.0'` (or a semver range / dist-tag / `file:<tarball>`) to pin or override (`>= 1.1.0`), or pin `@v1.1.0` / `@<commit-sha>` for strict Action pinning.
 
+### Auto-Regenerate on Branch Pushes (`mode: commit`)
+
+Use `mode: commit` on non-`main` branch pushes when contributors edit `everyharness.yaml` or skills without Node locally:
+
+```yaml
+name: everyharness-autocommit
+on:
+  push:
+    branches: ["**", "!main"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: everyharness-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  regenerate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        # To trigger CI checks on bot commits, pass a PAT or GitHub App token:
+        # with:
+        #   token: ${{ secrets.EVERYHARNESS_BOT_TOKEN }}
+      - uses: prime-radiant-inc/everyharness@v1
+        with:
+          mode: commit
+```
+
+> [!IMPORTANT]
+> **`GITHUB_TOKEN` pushes do not trigger CI checks.** Commits pushed with the default `GITHUB_TOKEN` never trigger `push` workflows, leave `pull_request` workflows awaiting maintainer approval, and cannot satisfy signed-commit rules. Pass a PAT or GitHub App token to `actions/checkout`'s `token:` input and pair with a `mode: check` workflow on `pull_request` and `merge_group`.
+
+`mode: commit` refuses `pull_request_target` (`exit 1`), falls back to `mode: check` on `merge_group` and fork `pull_request` events, requires an attached branch matching `GITHUB_REF`/`GITHUB_HEAD_REF` with an empty index and clean `working-directory`, stages owned paths (`--literal-pathspecs`), and pushes with `--force-with-lease`.
+
 ### Without Third-Party Actions (Plain CLI)
 
 GitHub-hosted `ubuntu-latest` and `macos-latest` runners preinstall Node 24 and `npm` — no `actions/setup-node` needed. Pass `--format github` for inline PR annotations:
@@ -79,7 +114,7 @@ jobs:
 ```
 
 ```yaml
-# Auto-regeneration on branch pushes (GITHUB_TOKEN pushes do not trigger CI checks)
+# Auto-regeneration on branch pushes (GITHUB_TOKEN caveats above still apply)
 name: everyharness-autocommit
 on:
   push:
@@ -109,11 +144,12 @@ jobs:
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `mode` | `check` | `'check'` (read-only gate). |
+| `mode` | `check` | `'check'` (read-only gate) or `'commit'` (regenerate and push with `--force-with-lease`). |
 | `version` | `''` | CLI version (`>= 1.1.0`): Action version from npm (`''`), npm semver/range/dist-tag, or `file:<tarball>`. |
 | `working-directory` | `.` | Plugin root directory relative to `$GITHUB_WORKSPACE`. |
+| `commit-message` | `chore: regenerate everyharness files` | Commit message subject used in `mode: commit`. |
 
-Outputs (always written to `$GITHUB_OUTPUT`): `changed` (`'true'`/`'false'`), `resolved-version` (resolved CLI semver or `''`).
+Outputs (always written to `$GITHUB_OUTPUT`): `changed` (`'true'`/`'false'`), `committed` (`'true'`/`'false'`), `commit-sha` (pushed SHA or `''`), `resolved-version` (resolved CLI semver or `''`).
 
 ## Configuration
 

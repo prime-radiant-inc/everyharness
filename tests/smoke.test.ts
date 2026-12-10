@@ -18,7 +18,7 @@ describe('version consistency', () => {
 })
 
 describe('action and workflow structure', () => {
-  it('action.yml defines node24 runner with 3 inputs and 2 outputs', () => {
+  it('action.yml defines node24 runner with 4 inputs and 4 outputs', () => {
     const parsed = parse(readFileSync('action.yml', 'utf8')) as {
       runs: { using: string; main: string }
       inputs: Record<string, unknown>
@@ -26,12 +26,15 @@ describe('action and workflow structure', () => {
     }
     expect(parsed.runs).toEqual({ using: 'node24', main: 'action/run.mjs' })
     expect(Object.keys(parsed.inputs).sort()).toEqual([
+      'commit-message',
       'mode',
       'version',
       'working-directory',
     ])
     expect(Object.keys(parsed.outputs).sort()).toEqual([
       'changed',
+      'commit-sha',
+      'committed',
       'resolved-version',
     ])
   })

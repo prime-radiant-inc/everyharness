@@ -52,9 +52,13 @@ jobs:
       - name: Assert Action outputs
         env:
           OUT_CHANGED: ${{ steps.eh.outputs.changed }}
+          OUT_COMMITTED: ${{ steps.eh.outputs.committed }}
+          OUT_COMMIT_SHA: ${{ steps.eh.outputs.commit-sha }}
           OUT_RESOLVED_VERSION: ${{ steps.eh.outputs.resolved-version }}
         run: |
           expected_version=$(node -p 'require("./package.json").version')
           test "$OUT_CHANGED" = "false"
+          test "$OUT_COMMITTED" = "false"
+          test -z "$OUT_COMMIT_SHA"
           test "$OUT_RESOLVED_VERSION" = "$expected_version"
           rm -f everyharness-*.tgz
