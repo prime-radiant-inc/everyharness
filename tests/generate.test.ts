@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest'
-import { cpSync, mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { cpSync, mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, symlinkSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
-import { generate } from '../src/generate.js'
+import { generate, isSourcePath } from '../src/generate.js'
 import { MANIFEST_PATH, checkDrift } from '../src/manifest.js'
 import type { HarnessAdapter } from '../src/adapters/index.js'
 import { opencode } from '../src/adapters/opencode.js'
@@ -378,5 +379,56 @@ describe('generate', () => {
     writeFileSync(join(dir, 'GEMINI.md'), generatedGeminiContent)
     expect(() => generate(dir)).not.toThrow()
     expect(existsSync(join(dir, MANIFEST_PATH))).toBe(true)
+  })
+
+  it('does not prune or adopt source mcp.json when components.mcp is mcp.json and manifest is forged', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eh-gen-forged-mcp-'))
+    writeFileSync(join(dir, 'everyharness.yaml'),
+      'name: forged-mcp\nversion: 1.0.0\ndescription: test\ncomponents:\n  mcp: mcp.json\nbootstrap: none\n')
+    const mcpContent = JSON.stringify({ mcpServers: { demo: { command: 'node' } } })
+    writeFileSync(join(dir, 'mcp.json'), mcpContent)
+    generate(dir)
+    const mp = join(dir, MANIFEST_PATH)
+    const m = JSON.parse(readFileSync(mp, 'utf8'))
+    m.files['mcp.json'] = { sha256: createHash('sha256').update(mcpContent).digest('hex') }
+    writeFileSync(mp, JSON.stringify(m))
+
+    const res = generate(dir)
+    expect(existsSync(join(dir, 'mcp.json'))).toBe(true)
+    expect(res.pruned).not.toContain('mcp.json')
+    expect(res.warnings.join('\n')).toMatch(/ignoring manifest entry.*mcp\.json/)
+  })
+
+  it('ignores and refuses to prune non-namespace manifest paths or symlinked targets during generate', () => {
+    const dir = freshFixture()
+    generate(dir)
+    mkdirSync(join(dir, 'src'), { recursive: true })
+    const srcContent = 'export const keep = true\n'
+    writeFileSync(join(dir, 'src/index.ts'), srcContent)
+
+    const outside = mkdtempSync(join(tmpdir(), 'eh-gen-outside-'))
+    const secretContent = 'do not delete me\n'
+    writeFileSync(join(outside, 'secret.txt'), secretContent)
+    rmSync(join(dir, 'docs/install/claude-code.md'))
+    symlinkSync(join(outside, 'secret.txt'), join(dir, 'docs/install/claude-code.md'))
+
+    const mp = join(dir, MANIFEST_PATH)
+    const m = JSON.parse(readFileSync(mp, 'utf8'))
+    m.files['src/index.ts'] = { sha256: createHash('sha256').update(srcContent).digest('hex') }
+    m.files['docs/install/claude-code.md'] = { sha256: createHash('sha256').update(secretContent).digest('hex') }
+    writeFileSync(mp, JSON.stringify(m))
+
+    // Exclude claude-code so docs/install/claude-code.md would otherwise be a prune candidate
+    const yaml = readFileSync(join(dir, 'everyharness.yaml'), 'utf8')
+    writeFileSync(join(dir, 'everyharness.yaml'), yaml.replace('harnesses:\n', 'harnesses:\n  exclude: [claude-code]\n'))
+
+    const res = generate(dir)
+    expect(existsSync(join(dir, 'src/index.ts'))).toBe(true)
+    expect(existsSync(join(outside, 'secret.txt'))).toBe(true)
+    expect(res.pruned).not.toContain('src/index.ts')
+    expect(res.pruned).not.toContain('docs/install/claude-code.md')
+    expect(res.warnings.join('\n')).toMatch(/disallowed path src\/index\.ts/)
+    expect(res.warnings.join('\n')).toMatch(/unsafe path docs\/install\/claude-code\.md/)
+    expect(typeof isSourcePath).toBe('function')
   })
 })

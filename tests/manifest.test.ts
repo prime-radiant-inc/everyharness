@@ -1,9 +1,9 @@
 import { describe, it, expect } from 'vitest'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, statSync, chmodSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, statSync, chmodSync, existsSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { writeFileSet, deepMerge } from '../src/fileset.js'
-import { saveManifest, checkDrift, MANIFEST_PATH } from '../src/manifest.js'
+import { writeFileSet, deepMerge, assertContainedPath } from '../src/fileset.js'
+import { saveManifest, checkDrift, buildManifest, isAllowedOutputPath, MANIFEST_PATH } from '../src/manifest.js'
 import { ConfigError } from '../src/config.js'
 
 function tmp(): string {
@@ -43,6 +43,36 @@ describe('writeFileSet', () => {
       ]),
     ).toThrowError(ConfigError)
     expect(existsSync(join(dir, 'good.txt'))).toBe(false)
+  })
+
+  it('writeFileSet and checkDrift reject symlinked files and symlinked parent directories escaping root', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'eh-outside-'))
+    writeFileSync(join(outside, 'secret.txt'), 'secret')
+    const dir = tmp()
+    symlinkSync(outside, join(dir, 'escaped-dir'))
+    expect(() => writeFileSet(dir, [{ path: 'escaped-dir/pwn.txt', content: 'x' }])).toThrow(ConfigError)
+
+    writeFileSet(dir, [{ path: 'gen/one.txt', content: 'one' }])
+    saveManifest(dir, [{ path: 'gen/one.txt', content: 'one' }], '1.1.0')
+    rmSync(join(dir, 'gen/one.txt'))
+    symlinkSync(join(outside, 'secret.txt'), join(dir, 'gen/one.txt'))
+    expect(() => checkDrift(dir)).toThrow(ConfigError)
+  })
+
+  it('assertContainedPath rejects empty paths, dangling symlinks, and symlinked target files inside root', () => {
+    const dir = tmp()
+    expect(() => assertContainedPath(dir, '')).toThrow(ConfigError)
+    expect(() => assertContainedPath(dir, '.')).toThrow(ConfigError)
+
+    writeFileSet(dir, [{ path: 'gen/real.txt', content: 'real' }])
+    symlinkSync(join(dir, 'gen/real.txt'), join(dir, 'gen/internal-link.txt'))
+    expect(() => assertContainedPath(dir, 'gen/internal-link.txt')).toThrow(ConfigError)
+
+    symlinkSync(join(dir, 'nonexistent-target'), join(dir, 'dangling-dir'))
+    expect(() => assertContainedPath(dir, 'dangling-dir/file.txt')).toThrow(ConfigError)
+
+    symlinkSync(join(dir, 'nonexistent.txt'), join(dir, 'dangling-file.txt'))
+    expect(() => assertContainedPath(dir, 'dangling-file.txt')).toThrow(ConfigError)
   })
 })
 
@@ -185,5 +215,38 @@ describe('manifest + drift', () => {
     writeFileSync(join(dir, MANIFEST_PATH), '{"schema":1}')
     expect(() => checkDrift(dir)).toThrowError(ConfigError)
     expect(() => checkDrift(dir)).toThrowError(/unrecognized format/)
+  })
+
+  it('buildManifest sorts entries and records sha256 and executable flags', () => {
+    const m = buildManifest(
+      [
+        { path: 'z.txt', content: 'z' },
+        { path: 'a.sh', content: '#!/bin/sh\n', executable: true },
+      ],
+      '1.1.0',
+    )
+    expect(m.schema).toBe(1)
+    expect(m.tool).toBe('everyharness@1.1.0')
+    expect(Object.keys(m.files)).toEqual(['a.sh', 'z.txt'])
+    expect(m.files['a.sh'].executable).toBe(true)
+    expect(m.files['z.txt'].executable).toBeUndefined()
+  })
+
+  it('isAllowedOutputPath accepts all built-in adapter/doc outputs and rejects source or arbitrary repo paths', () => {
+    for (const ok of [
+      '.claude-plugin/plugin.json', '.cursor-plugin/plugin.json', '.codex-plugin/plugin.json',
+      '.devin-plugin/plugin.json', '.kimi-plugin/plugin.json', '.hermes-plugin/plugin.yaml',
+      '.muse-plugin/plugin.json', '.agents/plugins/marketplace.json', '.opencode/plugins/p.js',
+      '.pi/extensions/p.ts', 'hooks/everyharness/session-start', 'docs/install/codex.md',
+      'docs/support-matrix.md', 'commands/hello.toml', 'package.json', 'plugin.json',
+      'mcp.json', 'gemini-extension.json', 'GEMINI.md',
+    ]) expect(isAllowedOutputPath(ok)).toBe(true)
+
+    for (const bad of [
+      '', '/', '/plugin.json', 'everyharness.yaml', 'src/index.ts', 'README.md',
+      '.everyharness/manifest.json', 'commands/hello.md', 'commands/nested/hello.toml',
+      'skills/a/SKILL.md', '.git/config', '.claude-plugin/../src/index.ts',
+      '.claude-plugin\\plugin.json', '.claude-plugin/',
+    ]) expect(isAllowedOutputPath(bad)).toBe(false)
   })
 })

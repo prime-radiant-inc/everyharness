@@ -1,8 +1,15 @@
-import { rmSync, rmdirSync, readdirSync, readFileSync, existsSync, statSync } from 'node:fs'
-import { dirname, join, resolve, isAbsolute, sep } from 'node:path'
+import { rmSync, rmdirSync, readdirSync, readFileSync, existsSync, statSync, lstatSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import { buildModel } from './model.js'
-import { writeFileSet, type FileSet, type GeneratedFile } from './fileset.js'
-import { saveManifest, loadManifest, sha256, type GenerationManifest } from './manifest.js'
+import { assertContainedPath, writeFileSet, type FileSet, type GeneratedFile } from './fileset.js'
+import {
+  isAllowedOutputPath,
+  saveManifest,
+  loadManifest,
+  sha256,
+  type GenerationManifest,
+  type ManifestEntry,
+} from './manifest.js'
 import { adapters, type HarnessAdapter } from './adapters/index.js'
 import { emitDocs, injectReadme } from './docs-emit.js'
 import { ConfigError, type EveryharnessConfig } from './config.js'
@@ -17,7 +24,7 @@ export interface GenerateResult {
   readmeInjected: boolean
 }
 
-function isSourcePath(path: string, config: EveryharnessConfig): boolean {
+export function isSourcePath(path: string, config: EveryharnessConfig): boolean {
   if (path === 'everyharness.yaml') return true
   if (path === config.components.hooks || path === config.components.mcp) return true
   const { skills, commands, agents } = config.components
@@ -92,6 +99,25 @@ export function generate(
   }
   const rootAbs = resolve(root)
 
+  const trustedPriorFiles: Record<string, ManifestEntry> = Object.create(null)
+  if (prior) {
+    const enforceOutputNamespace = adapterList === adapters
+    for (const [path, entry] of Object.entries(prior.files)) {
+      try {
+        assertContainedPath(root, path)
+      } catch (e) {
+        if (!(e instanceof ConfigError)) throw e
+        warnings.push(`ignoring manifest entry with unsafe path ${path}`)
+        continue
+      }
+      if (isSourcePath(path, model.config) || (enforceOutputNamespace && !isAllowedOutputPath(path))) {
+        warnings.push(`ignoring manifest entry with disallowed path ${path}`)
+        continue
+      }
+      trustedPriorFiles[path] = entry
+    }
+  }
+
   // A plain `mcp.json` at the plugin root is the Agent Plugins 1.0 on-disk
   // name, not everyharness's MCP source default (`.mcp.json`). If one is
   // sitting there unrecognized — not something an adapter emitted this run,
@@ -104,8 +130,15 @@ export function generate(
   if (model.config.components.mcp === '.mcp.json') {
     const strayAbs = resolve(root, 'mcp.json')
     const inNewFiles = files.some((f) => f.path === 'mcp.json')
-    const inPriorManifest = prior !== undefined && Object.prototype.hasOwnProperty.call(prior.files, 'mcp.json')
-    if (!inNewFiles && !inPriorManifest && existsSync(strayAbs) && statSync(strayAbs).isFile()) {
+    const inPriorManifest =
+      prior !== undefined && Object.prototype.hasOwnProperty.call(trustedPriorFiles, 'mcp.json')
+    if (
+      !inNewFiles &&
+      !inPriorManifest &&
+      existsSync(strayAbs) &&
+      !lstatSync(strayAbs).isSymbolicLink() &&
+      statSync(strayAbs).isFile()
+    ) {
       warnings.push(
         'found mcp.json at the plugin root; the source MCP default is .mcp.json — rename it if it is your MCP config',
       )
@@ -126,9 +159,9 @@ export function generate(
   // user-authored" once the manifest recording that is gone.
   const conflicts: string[] = []
   for (const file of files) {
-    const abs = resolve(root, file.path)
+    const abs = assertContainedPath(root, file.path)
     if (!existsSync(abs)) continue
-    if (prior && Object.prototype.hasOwnProperty.call(prior.files, file.path)) continue
+    if (Object.prototype.hasOwnProperty.call(trustedPriorFiles, file.path)) continue
     if (readFileSync(abs, 'utf8') === file.content) continue
     conflicts.push(file.path)
   }
@@ -149,26 +182,22 @@ export function generate(
   const pruned: string[] = []
   if (prior) {
     const newPaths = new Set(files.map((f) => f.path))
-    for (const [path, entry] of Object.entries(prior.files)) {
+    for (const [path, entry] of Object.entries(trustedPriorFiles)) {
       if (newPaths.has(path)) continue
 
-      // Skip and warn if path is unsafe (absolute or escapes root)
-      if (isAbsolute(path)) {
-        warnings.push(`ignoring manifest entry with unsafe path ${path}`)
-        continue
-      }
-      const abs = resolve(root, path)
-      if (!abs.startsWith(rootAbs + sep)) {
-        warnings.push(`ignoring manifest entry with unsafe path ${path}`)
-        continue
-      }
+      const abs = assertContainedPath(root, path)
 
       if (!existsSync(abs)) continue
       if (sha256(readFileSync(abs, 'utf8')) === entry.sha256) {
         rmSync(abs)
         pruned.push(path)
         let parent = dirname(abs)
-        while (resolve(parent) !== rootAbs && existsSync(parent) && readdirSync(parent).length === 0) {
+        while (
+          resolve(parent) !== rootAbs &&
+          existsSync(parent) &&
+          lstatSync(parent).isDirectory() &&
+          readdirSync(parent).length === 0
+        ) {
           rmdirSync(parent)
           parent = dirname(parent)
         }
