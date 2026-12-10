@@ -15,3 +15,53 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+
+  action-dogfood:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build, pack tarball, and scaffold fixture (using built-in runner Node)
+        id: pack
+        run: |
+          npm ci
+          npm run build
+          tarball=$(npm pack --pack-destination "$RUNNER_TEMP" --silent)
+          echo "tarball=$RUNNER_TEMP/$tarball" >> "$GITHUB_OUTPUT"
+          rm -rf .tmp-dogfood-fixture
+          cp -R fixtures/kitchen-sink .tmp-dogfood-fixture
+          node dist/cli.js generate --dir .tmp-dogfood-fixture
+      - name: Run local Action on clean fixture
+        uses: ./
+        with:
+          working-directory: .tmp-dogfood-fixture
+          version: file:${{ steps.pack.outputs.tarball }}
+      - name: Introduce drift in fixture
+        run: echo "hand-edited" >> .tmp-dogfood-fixture/GEMINI.md
+      - name: Run local Action on drifted fixture
+        id: drifted
+        continue-on-error: true
+        uses: ./
+        with:
+          working-directory: .tmp-dogfood-fixture
+          version: file:${{ steps.pack.outputs.tarball }}
+      - name: Assert drifted check failed with exit 3 and repo-relative annotation
+        env:
+          DRIFTED_OUTCOME: ${{ steps.drifted.outcome }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+        run: |
+          test "$DRIFTED_OUTCOME" = "failure"
+          set +e
+          out=$(cd "$RUNNER_TEMP" && npm_config_ignore_scripts=true npx --yes --package="file:$TARBALL" -- everyharness check --format github --dir "$GITHUB_WORKSPACE/.tmp-dogfood-fixture")
+          rc=$?
+          set -e
+          test "$rc" -eq 3
+          printf '%s\n' "$out" | grep -Fq '::error file=.tmp-dogfood-fixture/GEMINI.md,title=Generated file drifted::'
+      - name: Clean up fixture
+        if: always()
+        run: rm -rf .tmp-dogfood-fixture
