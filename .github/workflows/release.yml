@@ -2,14 +2,14 @@ name: Release
 
 # Push a `vX.Y.Z` tag on a commit on main to publish to npm. The version comes from
 # package.json (and TOOL_VERSION in src/generate.ts); the guards below fail the run if the
-# tag disagrees with either, or if the tagged commit isn't on main.
+# tag disagrees with either, or if the tagged commit isn't on main. Stable `vX.Y.Z` releases
+# also update the corresponding major tag (e.g. `v1`).
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*.*.*"]
 
 permissions:
   contents: read
-  id-token: write # OIDC for npm trusted publishing + provenance
 
 concurrency:
   group: release-${{ github.ref }}
@@ -18,6 +18,9 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # OIDC for npm trusted publishing + provenance
     steps:
       - uses: actions/checkout@v6
         with:
@@ -59,3 +62,22 @@ jobs:
           else
             npm publish --tag "$DIST_TAG"
           fi
+
+  major-tag:
+    runs-on: ubuntu-24.04
+    needs: publish
+    if: "!contains(github.ref_name, '-')"
+    permissions:
+      contents: write
+    concurrency:
+      group: release-major-tag
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+      - name: Update major tag
+        run: |
+          MAJOR="${GITHUB_REF_NAME%%.*}"
+          GIT_COMMITTER_NAME="github-actions[bot]" \
+          GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+            git tag -fa "$MAJOR" -m "Release $GITHUB_REF_NAME" "$GITHUB_SHA"
+          git push --force origin "refs/tags/$MAJOR"

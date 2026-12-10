@@ -3,15 +3,58 @@ on:
   push:
     branches: [main]
   pull_request:
+
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
-          node-version: 22
+          node-version: "24"
           cache: npm
       - run: npm ci
       - run: npm run build
       - run: npm test
+
+  action-dogfood:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+      - name: Build, pack tarball, and scaffold fixture
+        id: pack
+        run: |
+          npm ci
+          npm run build
+          TARBALL=$(npm pack --silent)
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+          rm -rf .worktrees/ks-dogfood
+          mkdir -p .worktrees
+          cp -R fixtures/kitchen-sink .worktrees/ks-dogfood
+          node dist/cli.js generate --dir .worktrees/ks-dogfood
+      - name: Run local Action
+        id: eh
+        uses: ./
+        with:
+          working-directory: .worktrees/ks-dogfood
+          version: file:${{ github.workspace }}/${{ steps.pack.outputs.tarball }}
+      - name: Assert Action outputs
+        env:
+          OUT_CHANGED: ${{ steps.eh.outputs.changed }}
+          OUT_RESOLVED_VERSION: ${{ steps.eh.outputs.resolved-version }}
+        run: |
+          expected_version=$(node -p 'require("./package.json").version')
+          test "$OUT_CHANGED" = "false"
+          test "$OUT_RESOLVED_VERSION" = "$expected_version"
+          rm -f everyharness-*.tgz

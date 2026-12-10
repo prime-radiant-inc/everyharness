@@ -1,0 +1,26 @@
+name: everyharness
+description: Validate multi-harness coding-agent plugin files from everyharness.yaml
+branding:
+  icon: layers
+  color: blue
+inputs:
+  mode:
+    description: "Execution mode: 'check' (read-only gate)"
+    required: false
+    default: check
+  version:
+    description: "CLI version: '' (Action version from npm), npm semver/range/dist-tag (>= 1.1.0), or file:<tarball>"
+    required: false
+    default: ''
+  working-directory:
+    description: "Plugin root directory relative to the repository workspace"
+    required: false
+    default: '.'
+outputs:
+  changed:
+    description: "'true' if generated files drifted or changed, else 'false'"
+  resolved-version:
+    description: "Resolved CLI semver, else ''"
+runs:
+  using: node24
+  main: action/run.mjs

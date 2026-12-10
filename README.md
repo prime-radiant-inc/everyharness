@@ -1,7 +1,7 @@
 # everyharness
 
 > [!NOTE]
-> **v1.1.0.** `everyharness` is published on npm (`npx everyharness`). The `everyharness.yaml` schema and generation-manifest format remain stable across 1.x. In CI, `everyharness check` catches config, schema, release-version, and generation-freshness drift in one command (see [docs/BROCHURE.md](docs/BROCHURE.md) for background).
+> **v1.1.0.** `everyharness` is published on npm (`npx everyharness`). The `everyharness.yaml` schema and generation-manifest format remain stable across 1.x. In CI, `everyharness check` catches config, schema, release-version, and generation-freshness drift in one command, and `uses: prime-radiant-inc/everyharness@v1` runs it as a zero-dependency GitHub Action (see [docs/BROCHURE.md](docs/BROCHURE.md) for background).
 
 Generate a coding-agent plugin for every harness from one config file.
 
@@ -34,7 +34,30 @@ npx everyharness bump 1.2.3        # set the version everywhere + regenerate (al
 
 ## Continuous Integration
 
-Keep generated files synchronized on every PR and push with `npx everyharness@1 check`.
+Keep generated files synchronized on every PR and push using the Node 24 GitHub Action (`uses: prime-radiant-inc/everyharness@v1`), or run `npx everyharness@1 check` directly. Linux and macOS runners only (`ubuntu-latest` or `macos-latest`; `win32` exits `1`); `git` and `npm` must be on `PATH`.
+
+### Read-Only Gate (`mode: check`, recommended)
+
+Use `mode: check` (the default) on pull requests and merge queues to fail fast when `everyharness.yaml`, skills, release versions, or generated manifests fall out of sync:
+
+```yaml
+name: everyharness
+on:
+  pull_request: {}
+  merge_group: {}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: prime-radiant-inc/everyharness@v1
+```
+
+`@v1` tracks the latest stable `v1.x.y` release. By default (`version: ''`), the Action installs the matching `everyharness` CLI version from npm; pass `version: '1.1.0'` (or a semver range / dist-tag / `file:<tarball>`) to pin or override (`>= 1.1.0`), or pin `@v1.1.0` / `@<commit-sha>` for strict Action pinning.
 
 ### Without Third-Party Actions (Plain CLI)
 
@@ -81,6 +104,16 @@ jobs:
             git diff --cached --quiet || (git commit -m "chore: regenerate everyharness files" && git push --force-with-lease)
           fi
 ```
+
+### Action Inputs and Outputs
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `mode` | `check` | `'check'` (read-only gate). |
+| `version` | `''` | CLI version (`>= 1.1.0`): Action version from npm (`''`), npm semver/range/dist-tag, or `file:<tarball>`. |
+| `working-directory` | `.` | Plugin root directory relative to `$GITHUB_WORKSPACE`. |
+
+Outputs (always written to `$GITHUB_OUTPUT`): `changed` (`'true'`/`'false'`), `resolved-version` (resolved CLI semver or `''`).
 
 ## Configuration
 
