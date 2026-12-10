@@ -146,9 +146,13 @@ export function bumpVersion(root: string, newVersion: string): BumpResult {
   return { newVersion, configOldVersion, files, generate: generateResult, audit }
 }
 
-// Report the version each declared file (and everyharness.yaml) holds, and
-// whether anything has drifted out of sync.
-export function bumpCheck(root: string): CheckResult {
+export interface ReleaseVersionCheckResult {
+  files: CheckFileStatus[]
+  configVersion: string
+  drift: boolean
+}
+
+export function checkReleaseVersions(root: string): ReleaseVersionCheckResult {
   const config = loadConfig(root)
   assertNoGeneratedBumpFiles(root, config)
   const files: CheckFileStatus[] = []
@@ -167,14 +171,25 @@ export function bumpCheck(root: string): CheckResult {
     versions.add(version)
   }
 
+  return {
+    files,
+    configVersion: config.version,
+    drift: versions.size > 1 || anyMissing,
+  }
+}
+
+// Report the version each declared file (and everyharness.yaml) holds, and
+// whether anything has drifted out of sync.
+export function bumpCheck(root: string): CheckResult {
+  const versionCheck = checkReleaseVersions(root)
   const drift = checkDrift(root)
   const staleGenerated = [...drift.missing, ...drift.modified].sort()
 
   return {
-    files,
-    configVersion: config.version,
+    files: versionCheck.files,
+    configVersion: versionCheck.configVersion,
     staleGenerated,
-    drift: versions.size > 1 || anyMissing || staleGenerated.length > 0,
+    drift: versionCheck.drift || staleGenerated.length > 0,
   }
 }
 

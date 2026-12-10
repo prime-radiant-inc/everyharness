@@ -2,6 +2,13 @@
 import { Command } from 'commander'
 import { generate, checkGenerate, formatStaleLines, TOOL_VERSION } from './generate.js'
 import { validate } from './validate.js'
+import {
+  runCheck,
+  buildDriftDiagnostics,
+  formatCheckReport,
+  formatGithubConfigError,
+} from './check.js'
+import type { DriftReport } from './manifest.js'
 import { renderMatrix } from './matrix.js'
 import { init } from './init.js'
 import { importPlugin } from './import.js'
@@ -58,6 +65,12 @@ function printBump(result: BumpResult): void {
   )
   console.log('')
   printAudit(result.audit)
+}
+
+function printDriftErrors(drift: DriftReport): void {
+  for (const d of buildDriftDiagnostics(drift)) {
+    console.error(d.line)
+  }
 }
 
 const program = new Command()
@@ -130,16 +143,42 @@ program
   .option('--dir <path>', 'plugin root directory', '.')
   .action((opts: { dir: string }) => {
     const result = validate(opts.dir)
-    for (const path of result.drift.modified) {
-      console.error(`drift: ${path} was modified after generation (regenerate, or move the change into harnesses.<name>.manifest)`)
-    }
-    for (const path of result.drift.missing) {
-      console.error(`drift: ${path} is recorded in the manifest but missing from disk (run \`everyharness generate\` to restore it)`)
-    }
+    printDriftErrors(result.drift)
     for (const err of result.schemaErrors) console.error(`schema: ${err}`)
     if (!result.drift.clean) process.exit(3)
     if (result.schemaErrors.length > 0) process.exit(2)
     console.log('validate: clean')
+  })
+
+program
+  .command('check')
+  .description('Run validate, version check, and in-memory generate --check')
+  .option('--dir <path>', 'plugin root directory', '.')
+  .option('--format <format>', 'output format: text | github', 'text')
+  .action((opts: { dir: string; format: string }) => {
+    if (opts.format !== 'text' && opts.format !== 'github') {
+      throw new ConfigError(`check: invalid --format "${opts.format}": expected "text" or "github"`)
+    }
+    const format: 'text' | 'github' = opts.format
+    const workspace = process.env.GITHUB_WORKSPACE
+    let result
+    try {
+      result = runCheck(opts.dir)
+    } catch (error) {
+      if (format === 'github' && error instanceof ConfigError) {
+        const report = formatGithubConfigError(error, { dir: opts.dir, workspace })
+        for (const line of report.stderr) console.error(line)
+        for (const line of report.stdout) process.stdout.write(`${line}\n`)
+        process.exit(1)
+      }
+      throw error
+    }
+
+    const report = formatCheckReport(result, { dir: opts.dir, format, workspace })
+    for (const line of report.warnings) console.warn(line)
+    for (const line of report.stderr) console.error(line)
+    for (const line of report.stdout) process.stdout.write(`${line}\n`)
+    if (result.exitCode !== 0) process.exit(result.exitCode)
   })
 
 program
