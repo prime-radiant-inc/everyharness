@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, cpSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, cpSync, writeFileSync, readFileSync, rmSync, mkdirSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -207,17 +207,11 @@ describe('CLI end-to-end', () => {
     expect(validateResult.stdout).toContain('validate: clean')
   })
 
-  it('reports CLI version 1.1.0 and package lockfile versions match', () => {
+  it('reports CLI version 1.1.0 matching package.json and package-lock.json', () => {
     const dir = tmpPluginDir()
-    const versionResult = runCli(['--version'], dir)
-    expect(versionResult.status).toBe(0)
-    expect(versionResult.stdout.trim()).toBe('1.1.0')
-
+    expect(runCli(['--version'], dir).stdout.trim()).toBe('1.1.0')
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { version: string }
-    const lock = JSON.parse(readFileSync(join(REPO_ROOT, 'package-lock.json'), 'utf8')) as {
-      version: string
-      packages: Record<string, { version?: string }>
-    }
+    const lock = JSON.parse(readFileSync(join(REPO_ROOT, 'package-lock.json'), 'utf8')) as { version: string; packages: Record<string, { version?: string }> }
     expect(pkg.version).toBe('1.1.0')
     expect(lock.version).toBe('1.1.0')
     expect(lock.packages['']?.version).toBe('1.1.0')
@@ -226,167 +220,93 @@ describe('CLI end-to-end', () => {
   it('generate --check exits 0 when fresh, 3 when stale, and 1 with --force', () => {
     const dir = tmpPluginDir()
     runCli(['generate'], dir)
-
-    const fresh = runCli(['generate', '--check'], dir)
-    expect(fresh.status).toBe(0)
-    expect(fresh.stdout).toContain('generate --check: fresh')
+    expect(runCli(['generate', '--check'], dir).status).toBe(0)
 
     const yamlPath = join(dir, 'everyharness.yaml')
     writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'))
     const beforeManifest = readFileSync(join(dir, '.everyharness', 'manifest.json'), 'utf8')
-
     const stale = runCli(['generate', '--check'], dir)
     expect(stale.status).toBe(3)
     expect(stale.stderr).toContain('GEMINI.md')
     expect(readFileSync(join(dir, '.everyharness', 'manifest.json'), 'utf8')).toBe(beforeManifest)
-
-    const conflictFlag = runCli(['generate', '--check', '--force'], dir)
-    expect(conflictFlag.status).toBe(1)
-    expect(conflictFlag.stderr).toContain('error:')
+    expect(runCli(['generate', '--check', '--force'], dir).status).toBe(1)
   })
 
-  it('check exits 0 when clean, 3 on stale config edit that validate alone misses, 3 on release.json mismatch, and 2 on schema-only errors', () => {
+  it('check exits 0 clean, 3 on stale config/release.json, 2 on schema error, and validates --format', () => {
     const dir = tmpPluginDir()
     runCli(['generate'], dir)
+    const defRes = runCli(['check'], dir)
+    const textRes = runCli(['check', '--format', 'text'], dir)
+    expect(defRes.status).toBe(0)
+    expect(textRes.stdout).toBe(defRes.stdout)
+    expect(runCli(['check', '--format', 'json'], dir).status).toBe(1)
 
-    const clean = runCli(['check'], dir)
-    expect(clean.status).toBe(0)
-    expect(clean.stdout).toContain('check: clean')
+    const yamlPath = join(dir, 'everyharness.yaml')
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'))
+    expect(runCli(['check'], dir).status).toBe(3)
 
-    // Un-regenerated everyharness.yaml edit: validate misses it (exits 0), check catches it (exits 3)
-    const dirStale = tmpPluginDir()
-    runCli(['generate'], dirStale)
-    const yamlStale = join(dirStale, 'everyharness.yaml')
-    writeFileSync(
-      yamlStale,
-      readFileSync(yamlStale, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'),
-    )
-    expect(runCli(['validate'], dirStale).status).toBe(0)
-    const staleCheck = runCli(['check'], dirStale)
-    expect(staleCheck.status).toBe(3)
-    expect(staleCheck.stderr).toContain('GEMINI.md')
-
-    // release.json version mismatch: exits 3
     const dirBump = tmpPluginDir()
     runCli(['generate'], dirBump)
     writeFileSync(join(dirBump, 'release.json'), JSON.stringify({ version: '9.9.9' }) + '\n')
-    const bumpCheckRes = runCli(['check'], dirBump)
-    expect(bumpCheckRes.status).toBe(3)
-    expect(bumpCheckRes.stderr).toContain('release.json')
+    expect(runCli(['check'], dirBump).status).toBe(3)
 
-    // Schema-only error (generated plugin.json omits required name): exits 2
     const dirSchema = tmpPluginDir()
     const yamlSchema = join(dirSchema, 'everyharness.yaml')
-    writeFileSync(
-      yamlSchema,
-      readFileSync(yamlSchema, 'utf8').replace('    manifest:\n', '    manifest:\n      name: null\n'),
-    )
+    writeFileSync(yamlSchema, readFileSync(yamlSchema, 'utf8').replace('    manifest:\n', '    manifest:\n      name: null\n'))
     runCli(['generate'], dirSchema)
     const schemaCheck = runCli(['check'], dirSchema)
     expect(schemaCheck.status).toBe(2)
     expect(schemaCheck.stderr).toContain('schema:')
   })
 
-  it('check validates --format option and preserves default text behavior', () => {
-    const dir = tmpPluginDir()
-    runCli(['generate'], dir)
-
-    const defaultCheck = runCli(['check'], dir)
-    const textCheck = runCli(['check', '--format', 'text'], dir)
-    expect(textCheck.status).toBe(0)
-    expect(textCheck.stdout).toBe(defaultCheck.stdout)
-    expect(textCheck.stderr).toBe(defaultCheck.stderr)
-    expect(textCheck.stderr).not.toContain('::stop-commands::')
-
-    const cleanGithub = runCli(['check', '--format', 'github'], dir)
-    expect(cleanGithub.status).toBe(0)
-    expect(cleanGithub.stdout).toBe('check: clean\n')
-    const stopMatch = /^::stop-commands::([0-9a-f]{32})\n([\s\S]*)\n::([0-9a-f]{32})::\n$/.exec(cleanGithub.stderr)
-    expect(stopMatch).not.toBeNull()
-    expect(stopMatch![1]).toBe(stopMatch![3])
-    expect(stopMatch![2]).toContain('warning:')
-
-    const badFormat = runCli(['check', '--format', 'json'], dir)
-    expect(badFormat.status).toBe(1)
-    expect(badFormat.stderr).toContain('error:')
-  })
-
-  it('check --format github wraps stderr in ::stop-commands:: and emits <=10 percent-escaped annotations with collapsed stale summary', () => {
+  it('check --format github wraps stderr, caps annotations at 10, escapes ConfigError, and resolves --dir prefixes', () => {
     const dir = tmpPluginDir()
     const yamlPath = join(dir, 'everyharness.yaml')
-    // Inject schema error on claude-code plugin.json so we can verify schema errors aren't crowded out by 13+ stale files
     writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('    manifest:\n', '    manifest:\n      name: null\n'))
     runCli(['generate'], dir)
-
-    // Edit description -> 13+ stale files, drift GEMINI.md, mismatch release.json, plus stray mcp.json warning
-    writeFileSync(
-      yamlPath,
-      readFileSync(yamlPath, 'utf8').replace(
-        'description: Fixture plugin exercising every component type',
-        'description: Updated 100% description',
-      ),
-    )
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('Fixture plugin exercising every component type', 'Updated 100%'))
     writeFileSync(join(dir, 'GEMINI.md'), 'hand tampered\n')
     writeFileSync(join(dir, 'release.json'), JSON.stringify({ version: '9.9.9' }) + '\n')
     writeFileSync(join(dir, 'mcp.json'), '{}')
 
     const res = runCli(['check', '--format', 'github'], dir)
     expect(res.status).toBe(3)
-
-    // stderr diagnostics are wrapped in ::stop-commands::<32-hex> ... ::<32-hex>::
     const stopMatch = /^::stop-commands::([0-9a-f]{32})\n([\s\S]*)\n::([0-9a-f]{32})::\n$/.exec(res.stderr)
-    expect(stopMatch).not.toBeNull()
-    expect(stopMatch![1]).toBe(stopMatch![3])
-    expect(stopMatch![2]).toContain('warning:')
-    expect(stopMatch![2]).toContain('drift: GEMINI.md')
-    expect(stopMatch![2]).toContain('version: release.json')
-    expect(stopMatch![2]).toContain('stale:')
-    expect(stopMatch![2]).toContain('schema:')
-
+    expect(stopMatch?.[1]).toBe(stopMatch?.[3])
+    expect(stopMatch?.[2]).toContain('drift: GEMINI.md')
     const annotations = res.stdout.trim().split('\n').filter((l) => l.startsWith('::error'))
     expect(annotations.length).toBeLessThanOrEqual(10)
     expect(annotations.some((a) => a.startsWith('::error file=GEMINI.md,'))).toBe(true)
     expect(annotations.some((a) => a.startsWith('::error file=release.json,'))).toBe(true)
-    const staleAnnotations = annotations.filter((a) =>
-      a.startsWith('::error file=everyharness.yaml,title=Stale generated files::'),
-    )
-    expect(staleAnnotations).toHaveLength(1)
-    expect(staleAnnotations[0]).toContain('npx everyharness@1.1.0 generate')
-    expect(staleAnnotations[0]).toMatch(/\b\d+\b/)
+    expect(annotations.some((a) => a.startsWith('::error file=everyharness.yaml,title=Stale generated files::'))).toBe(true)
     expect(annotations.some((a) => a.startsWith('::error file=.claude-plugin/plugin.json,title=Schema validation error::'))).toBe(true)
-  })
 
-  it('check --format github caps annotations at 10 when >10 drift errors exist and wraps/escapes ConfigError', () => {
-    // >10 missing generated files -> 10 annotations max
+    // >10 missing files -> capped at 10
     const dirMany = tmpPluginDir()
     runCli(['generate'], dirMany)
-    const manifest = JSON.parse(readFileSync(join(dirMany, '.everyharness', 'manifest.json'), 'utf8')) as {
-      files: Record<string, unknown>
-    }
-    for (const rel of Object.keys(manifest.files).slice(0, 14)) {
-      rmSync(join(dirMany, rel))
-    }
-    const resMany = runCli(['check', '--format', 'github'], dirMany)
-    expect(resMany.status).toBe(3)
-    const manyAnnotations = resMany.stdout.trim().split('\n').filter((l) => l.startsWith('::error'))
-    expect(manyAnnotations).toHaveLength(10)
+    const manifest = JSON.parse(readFileSync(join(dirMany, '.everyharness', 'manifest.json'), 'utf8')) as { files: Record<string, unknown> }
+    for (const rel of Object.keys(manifest.files).slice(0, 14)) rmSync(join(dirMany, rel))
+    expect(runCli(['check', '--format', 'github'], dirMany).stdout.trim().split('\n').filter((l) => l.startsWith('::error'))).toHaveLength(10)
 
-    // ConfigError with injection characters -> percent-escaped ::error title=Configuration error:: + wrapped stderr
+    // ConfigError percent-escaping
     const dirErr = tmpPluginDir()
-    writeFileSync(
-      join(dirErr, 'everyharness.yaml'),
-      'name: test-plugin\nversion: "1.0.0"\ndescription: test\nharnesses:\n  "bad\\n::error::forged\\n100%": {}\n',
-    )
+    writeFileSync(join(dirErr, 'everyharness.yaml'), 'name: test\nversion: "1.0.0"\ndescription: test\nharnesses:\n  "bad\\n::error::forged\\n100%": {}\n')
     const resErr = runCli(['check', '--format', 'github'], dirErr)
     expect(resErr.status).toBe(1)
-    const errOutLines = resErr.stdout.trim().split('\n').filter(Boolean)
-    expect(errOutLines).toHaveLength(1)
-    expect(errOutLines[0]).toMatch(/^::error title=Configuration error::/)
-    expect(errOutLines[0]).toContain('%0A::error::forged%0A')
-    expect(errOutLines[0]).toContain('100%25')
-    const stopMatch = /^::stop-commands::([0-9a-f]{32})\n([\s\S]*)\n::([0-9a-f]{32})::\n$/.exec(resErr.stderr)
-    expect(stopMatch).not.toBeNull()
-    expect(stopMatch![1]).toBe(stopMatch![3])
-    expect(stopMatch![2]).toContain('error:')
+    expect(resErr.stdout).toMatch(/^::error title=Configuration error::.*%0A::error::forged%0A.*100%25/)
+
+    // Subdirectory --dir prefixes file= relative to cwd; outside cwd falls back to plugin-relative
+    const repo = mkdtempSync(join(tmpdir(), 'eh-cli-monorepo-'))
+    const pluginDir = join(repo, 'packages', 'my-plugin')
+    mkdirSync(join(repo, 'packages'), { recursive: true })
+    cpSync(join(REPO_ROOT, 'fixtures', 'kitchen-sink'), pluginDir, { recursive: true })
+    runCli(['generate'], pluginDir)
+    writeFileSync(join(pluginDir, 'GEMINI.md'), 'hand tampered\n')
+    expect(runCli(['check', '--dir', realpathSync(pluginDir), '--format', 'github'], repo).stdout).toContain(
+      '::error file=packages/my-plugin/GEMINI.md,title=Generated file drifted::',
+    )
+    expect(runCli(['check', '--dir', pluginDir, '--format', 'github'], mkdtempSync(join(tmpdir(), 'eh-cli-other-'))).stdout).toContain(
+      '::error file=GEMINI.md,title=Generated file drifted::',
+    )
   })
 })

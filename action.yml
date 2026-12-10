@@ -9,11 +9,7 @@ inputs:
     required: false
     default: check
   version:
-    description: "CLI version to run: '' (Action package version), 'manifest', 'source', or npm semver/range/dist-tag (>= 1.1.0)"
-    required: false
-    default: ''
-  drift:
-    description: "Pre-generate drift policy in mode: commit: 'overwrite' (default in commit mode; regenerates over drifted manifest-tracked files without passing --force over unowned files) or 'fail' (abort exit 3 on drifted generated files). Must be omitted or 'fail' in mode: check."
+    description: "CLI version: '' (Action version from npm), npm semver/range/dist-tag (>= 1.1.0), or file:<tarball>"
     required: false
     default: ''
   working-directory:
@@ -32,7 +28,7 @@ outputs:
   commit-sha:
     description: "40-character SHA of the pushed commit when committed is true, else ''"
   resolved-version:
-    description: "Resolved CLI semver (or source@<version>), else ''"
+    description: "Resolved CLI semver, else ''"
 runs:
   using: node24
   main: action/run.mjs

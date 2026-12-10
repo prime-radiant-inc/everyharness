@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { randomBytes } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { Command } from 'commander'
 import { generate, checkGenerate, TOOL_VERSION, type CheckGenerateResult } from './generate.js'
@@ -66,42 +67,35 @@ function printBump(result: BumpResult): void {
 
 const MAX_GITHUB_ANNOTATIONS = 10
 const SCHEMA_FILE_PREFIX_RE = /^(\.claude-plugin\/plugin\.json|plugin\.json|mcp\.json)(?:\/[^:]*)?:\s*/
-
-function escapeWorkflowData(s: string): string {
-  return s.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A')
-}
-
-function escapeWorkflowProperty(s: string): string {
-  return escapeWorkflowData(s).replace(/:/g, '%3A').replace(/,/g, '%2C')
-}
+const escapeData = (s: string) => s.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A')
+const escapeProp = (s: string) => escapeData(s).replace(/:/g, '%3A').replace(/,/g, '%2C')
 
 function formatErrorAnnotation(opts: { file?: string; title?: string; message: string }): string {
-  const props: string[] = []
-  if (opts.file) props.push(`file=${escapeWorkflowProperty(opts.file)}`)
-  if (opts.title) props.push(`title=${escapeWorkflowProperty(opts.title)}`)
-  const msg = escapeWorkflowData(opts.message)
-  return props.length > 0 ? `::error ${props.join(',')}::${msg}` : `::error::${msg}`
+  const props = [
+    ...(opts.file ? [`file=${escapeProp(opts.file)}`] : []),
+    ...(opts.title ? [`title=${escapeProp(opts.title)}`] : []),
+  ]
+  return `${props.length ? `::error ${props.join(',')}` : '::error'}::${escapeData(opts.message)}`
 }
 
 function writeStoppedStderr(lines: string[]): void {
   if (lines.length === 0) return
   const body = lines.join('\n')
-  let token: string
-  do {
-    token = randomBytes(16).toString('hex')
-  } while (body.includes(token))
+  let token = ''
+  while (!token || body.includes(token)) token = randomBytes(16).toString('hex')
   process.stderr.write(`::stop-commands::${token}\n${body}\n::${token}::\n`)
 }
 
-function resolveGithubDirPrefix(dir: string): string {
-  const rel = relative(process.cwd(), resolve(dir)).split(sep).join('/')
-  if (!rel || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) return ''
-  return rel
+function tryRealpath(p: string): string {
+  try { return realpathSync(p) } catch { return resolve(p) }
 }
 
-function prefixedFile(dirPrefix: string, relPath: string): string {
-  return dirPrefix ? `${dirPrefix}/${relPath}` : relPath
+function resolveGithubDirPrefix(dir: string): string {
+  const rel = relative(tryRealpath(process.cwd()), tryRealpath(dir)).split(sep).join('/')
+  return !rel || rel === '.' || rel === '..' || rel.startsWith('../') || isAbsolute(rel) ? '' : rel
 }
+
+const prefixedFile = (dirPrefix: string, relPath: string) => (dirPrefix ? `${dirPrefix}/${relPath}` : relPath)
 
 interface CheckDiagnostic {
   file: string
@@ -111,16 +105,8 @@ interface CheckDiagnostic {
 
 function buildDriftDiagnostics(drift: DriftReport): CheckDiagnostic[] {
   return [
-    ...drift.modified.map((path) => ({
-      file: path,
-      title: 'Generated file drifted',
-      line: `drift: ${path} was modified after generation (regenerate, or move the change into harnesses.<name>.manifest)`,
-    })),
-    ...drift.missing.map((path) => ({
-      file: path,
-      title: 'Generated file missing',
-      line: `drift: ${path} is recorded in the manifest but missing from disk (run \`everyharness generate\` to restore it)`,
-    })),
+    ...drift.modified.map((p) => ({ file: p, title: 'Generated file drifted', line: `drift: ${p} was modified after generation (regenerate, or move the change into harnesses.<name>.manifest)` })),
+    ...drift.missing.map((p) => ({ file: p, title: 'Generated file missing', line: `drift: ${p} is recorded in the manifest but missing from disk (run \`everyharness generate\` to restore it)` })),
   ]
 }
 
@@ -130,49 +116,26 @@ function printDriftErrors(drift: DriftReport): void {
 
 function generateStaleLines(result: CheckGenerateResult): string[] {
   const lines: string[] = []
-  if (result.missingManifest) {
-    lines.push(`stale: missing generation manifest (${MANIFEST_PATH}) (run \`everyharness generate\`)`)
-  } else if (result.manifestMismatch) {
-    lines.push(`stale: ${MANIFEST_PATH} entries do not match expected generation (run \`everyharness generate\`)`)
-  }
-  for (const path of result.added) {
-    lines.push(`stale: ${path} needs to be generated (run \`everyharness generate\`)`)
-  }
-  for (const path of result.modified) {
-    lines.push(`stale: ${path} is out of date (run \`everyharness generate\`)`)
-  }
-  for (const path of result.pruned) {
-    lines.push(`stale: ${path} would be pruned (run \`everyharness generate\`)`)
-  }
-  if (result.readmeOutdated) {
-    lines.push('stale: README.md install section is out of date (run `everyharness generate`)')
-  }
+  if (result.missingManifest) lines.push(`stale: missing generation manifest (${MANIFEST_PATH}) (run \`everyharness generate\`)`)
+  else if (result.manifestMismatch) lines.push(`stale: ${MANIFEST_PATH} entries do not match expected generation (run \`everyharness generate\`)`)
+  for (const p of result.added) lines.push(`stale: ${p} needs to be generated (run \`everyharness generate\`)`)
+  for (const p of result.modified) lines.push(`stale: ${p} is out of date (run \`everyharness generate\`)`)
+  for (const p of result.pruned) lines.push(`stale: ${p} would be pruned (run \`everyharness generate\`)`)
+  if (result.readmeOutdated) lines.push('stale: README.md install section is out of date (run `everyharness generate`)')
   return lines
-}
-
-function printGenerateStale(result: CheckGenerateResult): void {
-  for (const line of generateStaleLines(result)) console.error(line)
 }
 
 function buildVersionDiagnostics(bump: CheckResult): CheckDiagnostic[] {
   if (!bump.drift) return []
-  const items: CheckDiagnostic[] = []
-  for (const file of bump.files) {
+  return bump.files.flatMap((file) => {
     if (file.version === undefined) {
-      items.push({
-        file: file.path,
-        title: 'Version mismatch',
-        line: `version: ${file.path} (${file.field}) is missing (expected ${bump.configVersion})`,
-      })
-    } else if (file.version !== bump.configVersion) {
-      items.push({
-        file: file.path,
-        title: 'Version mismatch',
-        line: `version: ${file.path} (${file.field}) is ${file.version}, expected ${bump.configVersion} (run \`everyharness bump ${bump.configVersion}\`)`,
-      })
+      return [{ file: file.path, title: 'Version mismatch', line: `version: ${file.path} (${file.field}) is missing (expected ${bump.configVersion})` }]
     }
-  }
-  return items
+    if (file.version !== bump.configVersion) {
+      return [{ file: file.path, title: 'Version mismatch', line: `version: ${file.path} (${file.field}) is ${file.version}, expected ${bump.configVersion} (run \`everyharness bump ${bump.configVersion}\`)` }]
+    }
+    return []
+  })
 }
 
 const program = new Command()
@@ -221,7 +184,7 @@ program
       const result = checkGenerate(opts.dir)
       for (const warning of result.warnings) console.warn(`warning: ${warning}`)
       if (!result.fresh) {
-        printGenerateStale(result)
+        for (const line of generateStaleLines(result)) console.error(line)
         process.exit(3)
       }
       console.log('generate --check: fresh')
@@ -274,52 +237,26 @@ program
       throw error
     }
 
-    const warningLines = result.generate.warnings.map((w) => `warning: ${w}`)
-    const driftDiagnostics = buildDriftDiagnostics(result.validate.drift)
-    const versionDiagnostics = buildVersionDiagnostics(result.bump)
+    const warnings = result.generate.warnings.map((w) => `warning: ${w}`)
+    const driftDiags = buildDriftDiagnostics(result.validate.drift)
+    const verDiags = buildVersionDiagnostics(result.bump)
+    const staleLines = result.generate.fresh ? [] : generateStaleLines(result.generate)
+    const schemaLines = result.validate.schemaErrors.map((err) => `schema: ${err}`)
+
     if (!isGithub) {
-      for (const line of warningLines) console.warn(line)
-      if (result.exitCode === 0) {
-        console.log('check: clean')
-        return
-      }
-      for (const d of driftDiagnostics) console.error(d.line)
-      for (const d of versionDiagnostics) console.error(d.line)
-      if (!result.generate.fresh) {
-        printGenerateStale(result.generate)
-      }
-      for (const err of result.validate.schemaErrors) console.error(`schema: ${err}`)
+      for (const line of warnings) console.warn(line)
+      if (result.exitCode === 0) { console.log('check: clean'); return }
+      for (const line of [...driftDiags.map((d) => d.line), ...verDiags.map((d) => d.line), ...staleLines, ...schemaLines]) console.error(line)
       process.exit(result.exitCode)
     }
 
-    if (result.exitCode === 0) {
-      writeStoppedStderr(warningLines)
-      console.log('check: clean')
-      return
-    }
-
-    const staleLines = result.generate.fresh ? [] : generateStaleLines(result.generate)
-    const schemaLines = result.validate.schemaErrors.map((err) => `schema: ${err}`)
-    writeStoppedStderr([
-      ...warningLines,
-      ...driftDiagnostics.map((d) => d.line),
-      ...versionDiagnostics.map((d) => d.line),
-      ...staleLines,
-      ...schemaLines,
-    ])
+    if (result.exitCode === 0) { writeStoppedStderr(warnings); console.log('check: clean'); return }
+    writeStoppedStderr([...warnings, ...driftDiags.map((d) => d.line), ...verDiags.map((d) => d.line), ...staleLines, ...schemaLines])
 
     const dirPrefix = resolveGithubDirPrefix(opts.dir)
     const annotations: Array<{ file?: string; title?: string; message: string }> = [
-      ...driftDiagnostics.map((d) => ({
-        file: prefixedFile(dirPrefix, d.file),
-        title: d.title,
-        message: d.line,
-      })),
-      ...versionDiagnostics.map((d) => ({
-        file: prefixedFile(dirPrefix, d.file),
-        title: d.title,
-        message: d.line,
-      })),
+      ...driftDiags.map((d) => ({ file: prefixedFile(dirPrefix, d.file), title: d.title, message: d.line })),
+      ...verDiags.map((d) => ({ file: prefixedFile(dirPrefix, d.file), title: d.title, message: d.line })),
     ]
     if (!result.generate.fresh) {
       const dirFlag = dirPrefix ? ` --dir ${dirPrefix}` : ''
@@ -331,16 +268,9 @@ program
     }
     for (const err of result.validate.schemaErrors) {
       const match = SCHEMA_FILE_PREFIX_RE.exec(err)
-      annotations.push({
-        file: match ? prefixedFile(dirPrefix, match[1]) : undefined,
-        title: 'Schema validation error',
-        message: `schema: ${err}`,
-      })
+      annotations.push({ file: match ? prefixedFile(dirPrefix, match[1]) : undefined, title: 'Schema validation error', message: `schema: ${err}` })
     }
-
-    for (const ann of annotations.slice(0, MAX_GITHUB_ANNOTATIONS)) {
-      process.stdout.write(`${formatErrorAnnotation(ann)}\n`)
-    }
+    for (const ann of annotations.slice(0, MAX_GITHUB_ANNOTATIONS)) process.stdout.write(`${formatErrorAnnotation(ann)}\n`)
     process.exit(result.exitCode)
   })
 

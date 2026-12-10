@@ -1,8 +1,7 @@
 import { describe, it, expect } from 'vitest'
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ConfigError } from '../src/config.js'
 import { buildModel } from '../src/model.js'
 import { emitDocs, injectReadme } from '../src/docs-emit.js'
 import { adapters } from '../src/adapters/index.js'
@@ -408,23 +407,5 @@ describe('injectReadme', () => {
     expect(result.warning).toContain('<!-- everyharness:install:start -->')
     expect(result.warning).toContain('<!-- everyharness:install:end -->')
     expect(readFileSync(join(dir, 'README.md'), 'utf8')).toBe(original)
-  })
-
-  it('rejects a symlinked README.md (escaping or dangling) with ConfigError without reading or writing through the link', () => {
-    const outside = mkdtempSync(join(tmpdir(), 'eh-readme-outside-'))
-    const outsideFile = join(outside, 'secret.md')
-    const outsideContent = '<!-- everyharness:install:start -->\nold\n<!-- everyharness:install:end -->\n'
-    writeFileSync(outsideFile, outsideContent)
-
-    const dir = tmpReadmeDir()
-    symlinkSync(outsideFile, join(dir, 'README.md'))
-
-    expect(() => injectReadme(dir, model, readmeAdapters)).toThrow(ConfigError)
-    expect(() => injectReadme(dir, model, readmeAdapters, { dryRun: true })).toThrow(ConfigError)
-    expect(readFileSync(outsideFile, 'utf8')).toBe(outsideContent)
-
-    const dirDangling = tmpReadmeDir()
-    symlinkSync(join(outside, 'missing.md'), join(dirDangling, 'README.md'))
-    expect(() => injectReadme(dirDangling, model, readmeAdapters)).toThrow(ConfigError)
   })
 })

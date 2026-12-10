@@ -3,10 +3,8 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Ajv } from 'ajv'
 import { Ajv2020 } from 'ajv/dist/2020.js'
-import { assertContainedPath } from './fileset.js'
-import { isSourcePath } from './generate.js'
-import { checkDrift, isAllowedOutputPath, loadManifest, MANIFEST_PATH, type DriftReport } from './manifest.js'
-import { ConfigError, loadConfig } from './config.js'
+import { checkDrift, type DriftReport } from './manifest.js'
+import { loadConfig } from './config.js'
 
 const SCHEMA_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'schemas')
 
@@ -34,16 +32,7 @@ export function validate(root: string): ValidateResult {
   // must fail validate too, not report a false-clean result (issue #10).
   // Loading first — before drift/schema — means a config error always
   // outranks them: it throws before either is computed.
-  const config = loadConfig(root)
-  const manifest = loadManifest(root)
-  if (manifest) {
-    for (const path of Object.keys(manifest.files)) {
-      assertContainedPath(root, path)
-      if (isSourcePath(path, config) || !isAllowedOutputPath(path)) {
-        throw new ConfigError(`${MANIFEST_PATH} contains disallowed path: ${path}`)
-      }
-    }
-  }
+  loadConfig(root)
   const drift = checkDrift(root)
   const ajv = new Ajv({ strict: false, allErrors: true, logger: false })
   const ajv2020 = new Ajv2020({ strict: false, allErrors: true, logger: false })

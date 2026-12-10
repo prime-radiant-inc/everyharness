@@ -28,8 +28,6 @@ machine-maintained; edit rows, never the sentinels.
 | `docs/superpowers/plans/2026-08-12-publishable-marketplace.md` | plan | — | point-in-time | — |
 | `docs/superpowers/plans/2026-08-12-respect-user-hooks.md` | plan | — | point-in-time | — |
 | `docs/superpowers/plans/2026-08-12-validate-loads-config.md` | plan | — | point-in-time | — |
-| `docs/superpowers/specs/2026-12-10-github-action-design.md` | design spec | — | point-in-time | — |
-| `docs/superpowers/plans/2026-12-10-github-action.md` | plan | — | point-in-time | — |
 <!-- doc-index:end -->
 
 <!-- Decided gaps: no DICTIONARY.md yet (voice comes from the publication-writer

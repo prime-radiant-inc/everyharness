@@ -32,20 +32,23 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-      - name: Prepare generated fixture in .worktrees/ks-dogfood
+      - name: Build, pack tarball, and scaffold fixture
+        id: pack
         run: |
+          npm ci
+          npm run build
+          TARBALL=$(npm pack --silent)
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
           rm -rf .worktrees/ks-dogfood
           mkdir -p .worktrees
           cp -R fixtures/kitchen-sink .worktrees/ks-dogfood
-          npm ci
-          npm run build
           node dist/cli.js generate --dir .worktrees/ks-dogfood
-      - name: Run local Action (version=source)
+      - name: Run local Action
         id: eh
         uses: ./
         with:
           working-directory: .worktrees/ks-dogfood
-          version: source
+          version: file:${{ github.workspace }}/${{ steps.pack.outputs.tarball }}
       - name: Assert Action outputs
         env:
           OUT_CHANGED: ${{ steps.eh.outputs.changed }}
@@ -53,8 +56,9 @@ jobs:
           OUT_COMMIT_SHA: ${{ steps.eh.outputs.commit-sha }}
           OUT_RESOLVED_VERSION: ${{ steps.eh.outputs.resolved-version }}
         run: |
-          expected_version="source@$(node -p 'require("./package.json").version')"
+          expected_version=$(node -p 'require("./package.json").version')
           test "$OUT_CHANGED" = "false"
           test "$OUT_COMMITTED" = "false"
           test -z "$OUT_COMMIT_SHA"
           test "$OUT_RESOLVED_VERSION" = "$expected_version"
+          rm -f everyharness-*.tgz

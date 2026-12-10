@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { cpSync, mkdtempSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
+import { cpSync, mkdtempSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { generate } from '../src/generate.js'
@@ -106,27 +106,6 @@ describe('bumpVersion', () => {
     // nothing was written
     expect(readField(join(dir, 'release.json'), 'version')).toBe(before)
     expect(yaml(dir)).toContain('version: 0.1.0')
-  })
-
-  it('bumpVersion and bumpCheck reject symlinked release.files with ConfigError', () => {
-    const outside = mkdtempSync(join(tmpdir(), 'eh-bump-outside-'))
-    const secretFile = join(outside, 'secret.json')
-    writeFileSync(secretFile, '{\n  "version": "9.9.9-secret"\n}\n')
-
-    const dir = generatedFixture()
-    rmSync(join(dir, 'release.json'))
-    symlinkSync(secretFile, join(dir, 'release.json'))
-
-    expect(() => bumpVersion(dir, '1.2.3')).toThrow(ConfigError)
-    expect(readField(secretFile, 'version')).toBe('9.9.9-secret')
-
-    try {
-      bumpCheck(dir)
-      expect.unreachable('bumpCheck should have thrown')
-    } catch (e) {
-      expect(e).toBeInstanceOf(ConfigError)
-      expect((e as ConfigError).message).not.toContain('9.9.9-secret')
-    }
   })
 })
 

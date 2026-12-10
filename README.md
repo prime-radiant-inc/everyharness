@@ -34,10 +34,7 @@ npx everyharness bump 1.2.3        # set the version everywhere + regenerate (al
 
 ## Continuous Integration
 
-Keep generated files synchronized on every PR and push using the zero-dependency Node 24 GitHub Action (`uses: prime-radiant-inc/everyharness@v1`), or run `npx everyharness@1 check` directly.
-
-> [!NOTE]
-> **Supported runners:** The GitHub Action v1 supports **Linux and macOS runners only** (`ubuntu-latest` or `macos-latest`). Windows (`win32`) exits `1` because `core.autocrlf` and dropped `100755` executable bits break manifest fidelity. Both `git` and `npm` must be on `PATH` (preinstalled on GitHub-hosted runners; self-hosted runners should add `actions/setup-node` first).
+Keep generated files synchronized on every PR and push using the Node 24 GitHub Action (`uses: prime-radiant-inc/everyharness@v1`), or run `npx everyharness@1 check` directly. Linux and macOS runners only (`ubuntu-latest` or `macos-latest`; `win32` exits `1`); `git` and `npm` must be on `PATH`.
 
 ### Read-Only Gate (`mode: check`, recommended)
 
@@ -60,22 +57,17 @@ jobs:
       - uses: prime-radiant-inc/everyharness@v1
 ```
 
-**Pinning & version stability:**
-- `@v1` tracks the latest stable `v1.x.y` release. If you want minor `everyharness` updates not to turn unrelated PRs red when generated output evolves, pass `version: manifest` in `mode: check` so CI runs the exact SemVer recorded in `.everyharness/manifest.json` until you regenerate explicitly.
-- For strict supply-chain pinning, pin `@v1.1.0` or `@<commit-sha>` and keep it current with Dependabot (`github-actions`). Setting `@<commit-sha>` together with `version: source` verifies `package-lock.json` via `npm ci --ignore-scripts` and builds from the Action checkout, whereas npm installs (`''`, `'manifest'`, `<semver>`/range, or `npx`) pin the `everyharness` version while resolving its 8 pure-JS runtime dependencies within semver ranges.
-- **No-downgrade guard:** If `.everyharness/manifest.json` records a CLI newer than the resolved CLI (`>= 1.1.0`), the Action exits `1` rather than downgrading outputs.
+`@v1` tracks the latest stable `v1.x.y` release. By default (`version: ''`), the Action installs the matching `everyharness` CLI version from npm; pass `version: '1.1.0'` (or a semver range / dist-tag / `file:<tarball>`) to pin or override (`>= 1.1.0`), or pin `@v1.1.0` / `@<commit-sha>` for strict Action pinning.
 
 ### Auto-Regenerate on Branch Pushes (`mode: commit`)
 
-Use `mode: commit` on non-`main` branch pushes when contributors edit `everyharness.yaml` or Markdown skills without Node installed locally:
+Use `mode: commit` on non-`main` branch pushes when contributors edit `everyharness.yaml` or skills without Node locally:
 
 ```yaml
 name: everyharness-autocommit
 on:
   push:
-    branches:
-      - "**"
-      - "!main"
+    branches: ["**", "!main"]
 
 permissions:
   contents: write
@@ -98,31 +90,21 @@ jobs:
 ```
 
 > [!IMPORTANT]
-> **`GITHUB_TOKEN` pushes do not trigger CI checks.** `mode: commit` reuses `actions/checkout`'s persisted credentials: commits pushed with the default `GITHUB_TOKEN` never trigger `push` workflows, leave `pull_request` workflows awaiting maintainer approval, and cannot satisfy branch rules requiring signed commits. If your repository requires CI checks on auto-generated commits before merge, pass a fine-grained PAT or GitHub App token to `actions/checkout`'s `token:` input and pair it with a `mode: check` workflow on `pull_request` and `merge_group`.
+> **`GITHUB_TOKEN` pushes do not trigger CI checks.** Commits pushed with the default `GITHUB_TOKEN` never trigger `push` workflows, leave `pull_request` workflows awaiting maintainer approval, and cannot satisfy signed-commit rules. Pass a PAT or GitHub App token to `actions/checkout`'s `token:` input and pair with a `mode: check` workflow on `pull_request` and `merge_group`.
 
-`mode: commit` enforces strict safety preconditions before modifying or pushing files:
-- Refuses `pull_request_target` (`exit 1`), falls back to read-only `mode: check` (`committed: 'false'`) on `merge_group` and fork/missing-payload `pull_request` events, and only writes on `push`, same-repo `pull_request`, or `workflow_dispatch` (exiting `1` on all other events).
-- Requires an attached branch matching the triggering ref (`GITHUB_REF` on `push`/`workflow_dispatch`, `GITHUB_HEAD_REF` on `pull_request`), an empty repo-wide git index, and a clean `working-directory`.
-- Stages only manifest-tracked, pruned, and `README.md` marker paths, asserts `100755` modes in the git tree, and pushes with `--force-with-lease`.
-- **Drift policy (`drift: overwrite` default, `drift: fail` opt-in):** By default in `mode: commit`, `drift` resolves to `'overwrite'` — regenerating over drifted manifest-tracked files without passing `--force` over unowned files. Set `drift: fail` if you want `mode: commit` to abort (`exit 3`) whenever generated files were edited by hand.
+`mode: commit` refuses `pull_request_target` (`exit 1`), falls back to `mode: check` on `merge_group` and fork `pull_request` events, requires an attached branch matching `GITHUB_REF`/`GITHUB_HEAD_REF` with an empty index and clean `working-directory`, stages owned paths (`--literal-pathspecs`), and pushes with `--force-with-lease`.
 
 ### Without Third-Party Actions (Plain CLI)
 
-If your team avoids third-party GitHub Actions, run the CLI directly. On GitHub-hosted `ubuntu-latest` and `macos-latest` runners, Node 24 and `npm` are preinstalled — so not even `actions/setup-node` is required (add `actions/setup-node@v6` only if pinning Node on self-hosted runners).
-
-#### Read-only PR & merge-queue check
-
-Pass `--format github` to get the exact same `<= 10` inline PR diff annotations (with `::stop-commands::` stderr wrapping) as the Action, using only `actions/checkout@v6`:
+GitHub-hosted `ubuntu-latest` and `macos-latest` runners preinstall Node 24 and `npm` — no `actions/setup-node` needed. Pass `--format github` for inline PR annotations:
 
 ```yaml
+# Read-only PR & merge-queue check
 name: everyharness
 on:
   pull_request: {}
   merge_group: {}
-
-permissions:
-  contents: read
-
+permissions: { contents: read }
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -131,25 +113,16 @@ jobs:
       - run: npx --yes everyharness@1.1.0 check --format github
 ```
 
-#### Plain-CLI auto-regeneration
-
-If you also want CI auto-regeneration without third-party Actions, use a short `run:` step that reuses `actions/checkout`'s persisted credentials (`GITHUB_TOKEN` caveats above still apply):
-
 ```yaml
+# Auto-regeneration on branch pushes (GITHUB_TOKEN caveats above still apply)
 name: everyharness-autocommit
 on:
   push:
-    branches:
-      - "**"
-      - "!main"
-
-permissions:
-  contents: write
-
+    branches: ["**", "!main"]
+permissions: { contents: write }
 concurrency:
   group: everyharness-${{ github.ref }}
   cancel-in-progress: false
-
 jobs:
   regenerate:
     runs-on: ubuntu-latest
@@ -172,19 +145,11 @@ jobs:
 | Input | Default | Description |
 | --- | --- | --- |
 | `mode` | `check` | `'check'` (read-only gate) or `'commit'` (regenerate and push with `--force-with-lease`). |
-| `version` | `''` | CLI version (`>= 1.1.0`): Action version from npm (`''`), `'manifest'`, `'source'`, or an explicit npm semver, range (`^1.1.0`, `~1.1.0`), or dist-tag. |
-| `drift` | `''` | Pre-generate drift policy in `mode: commit`: `'overwrite'` (default in `commit` mode; regenerates over drifted manifest-tracked files without `--force`) or `'fail'` (abort `exit 3`). Must be omitted or `'fail'` in `mode: check`. |
-| `working-directory` | `.` | Plugin root directory relative to `$GITHUB_WORKSPACE` (verified inside workspace and git root). |
+| `version` | `''` | CLI version (`>= 1.1.0`): Action version from npm (`''`), npm semver/range/dist-tag, or `file:<tarball>`. |
+| `working-directory` | `.` | Plugin root directory relative to `$GITHUB_WORKSPACE`. |
 | `commit-message` | `chore: regenerate everyharness files` | Commit message subject used in `mode: commit`. |
 
-All outputs are written to `$GITHUB_OUTPUT` on every exit path:
-
-| Output | Description |
-| --- | --- |
-| `changed` | `'true'` if generated files drifted or changed, else `'false'`. |
-| `committed` | `'true'` if a commit was pushed in `mode: commit`, else `'false'`. |
-| `commit-sha` | 40-character SHA of the pushed commit when `committed` is `'true'`, else `''`. |
-| `resolved-version` | Resolved CLI semver (e.g. `'1.1.0'`) or `'source@<version>'`, else `''` on early failure. |
+Outputs (always written to `$GITHUB_OUTPUT`): `changed` (`'true'`/`'false'`), `committed` (`'true'`/`'false'`), `commit-sha` (pushed SHA or `''`), `resolved-version` (resolved CLI semver or `''`).
 
 ## Configuration
 

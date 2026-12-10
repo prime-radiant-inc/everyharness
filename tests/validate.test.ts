@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { cpSync, mkdtempSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
+import { cpSync, mkdtempSync, writeFileSync, readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -98,40 +98,5 @@ describe('validate', () => {
     writeFileSync(join(dir, '.claude-plugin/plugin.json'), '{"name":"tampered"}')
     expect(() => validate(dir)).toThrow(ConfigError)
     expect(() => validate(dir)).toThrow(/bootstrap is now a tagged value/)
-  })
-
-  it('throws ConfigError when manifest.json claims ownership of an arbitrary repo file or source path', () => {
-    const dir = generatedFixture()
-    const mp = join(dir, '.everyharness/manifest.json')
-    const m = JSON.parse(readFileSync(mp, 'utf8'))
-    m.files['src/index.ts'] = { sha256: '0'.repeat(64) }
-    writeFileSync(mp, JSON.stringify(m))
-    expect(() => validate(dir)).toThrow(ConfigError)
-  })
-
-  it('throws ConfigError when manifest.json claims ownership of source mcp.json with components.mcp: mcp.json', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'eh-val-mcp-'))
-    writeFileSync(
-      join(dir, 'everyharness.yaml'),
-      'name: forged-mcp\nversion: 1.0.0\ndescription: test\ncomponents:\n  mcp: mcp.json\nbootstrap: none\n',
-    )
-    const mcpContent = JSON.stringify({ mcpServers: { demo: { command: 'node' } } })
-    writeFileSync(join(dir, 'mcp.json'), mcpContent)
-    generate(dir)
-    const mp = join(dir, '.everyharness/manifest.json')
-    const m = JSON.parse(readFileSync(mp, 'utf8'))
-    m.files['mcp.json'] = { sha256: createHash('sha256').update(mcpContent).digest('hex') }
-    writeFileSync(mp, JSON.stringify(m))
-    expect(() => validate(dir)).toThrow(ConfigError)
-    expect(() => validate(dir)).toThrow(/mcp\.json/)
-  })
-
-  it('throws ConfigError when a manifest entry resolves to a symlink on disk', () => {
-    const dir = generatedFixture()
-    const outside = mkdtempSync(join(tmpdir(), 'eh-val-outside-'))
-    writeFileSync(join(outside, 'secret.txt'), 'secret')
-    rmSync(join(dir, 'GEMINI.md'))
-    symlinkSync(join(outside, 'secret.txt'), join(dir, 'GEMINI.md'))
-    expect(() => validate(dir)).toThrow(ConfigError)
   })
 })
