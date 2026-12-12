@@ -113,6 +113,7 @@ export function injectReadme(
   root: string,
   model: PluginModel,
   activeAdapters: HarnessAdapter[],
+  opts: { dryRun?: boolean } = {},
 ): { injected: boolean; warning?: string } {
   const path = join(root, 'README.md')
   if (!existsSync(path)) return { injected: false }
@@ -132,6 +133,7 @@ export function injectReadme(
   const next = `${before}\n\n${installMatrixTable(activeAdapters)}\n\n${after}`
 
   if (next === content) return { injected: false }
+  if (opts.dryRun) return { injected: true }
   writeFileSync(path, next)
   return { injected: true }
 }

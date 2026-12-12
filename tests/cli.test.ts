@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdtempSync, cpSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { TOOL_VERSION } from '../src/generate.js'
 
 // The only test file allowed to shell out: it exercises the built dist/cli.js
 // binary directly (spawnSync) to prove the process-level exit-code contract,
@@ -205,5 +206,52 @@ describe('CLI end-to-end', () => {
     const validateResult = runCli(['validate'], dir)
     expect(validateResult.status).toBe(0)
     expect(validateResult.stdout).toContain('validate: clean')
+  })
+
+  it('generate --check exits 0 when generated files are fresh', () => {
+    const dir = tmpPluginDir()
+    runCli(['generate'], dir)
+
+    const result = runCli(['generate', '--check'], dir)
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('generate --check: fresh')
+  })
+
+  it('generate --check exits 3 on stale files without mutating disk', () => {
+    const dir = tmpPluginDir()
+    runCli(['generate'], dir)
+
+    const yamlPath = join(dir, 'everyharness.yaml')
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'))
+    const beforeManifest = readFileSync(join(dir, '.everyharness', 'manifest.json'), 'utf8')
+
+    const stale = runCli(['generate', '--check'], dir)
+    expect(stale.status).toBe(3)
+    expect(stale.stderr).toContain('GEMINI.md')
+    expect(readFileSync(join(dir, '.everyharness', 'manifest.json'), 'utf8')).toBe(beforeManifest)
+  })
+
+  it('generate --check --force exits 1 with a clear error', () => {
+    const dir = tmpPluginDir()
+    const res = runCli(['generate', '--check', '--force'], dir)
+    expect(res.status).toBe(1)
+    expect(res.stderr).toContain('--check and --force cannot be used together')
+  })
+
+  it('generate --check reports CLI version skew when stale manifest used an older tool', () => {
+    const dir = tmpPluginDir()
+    runCli(['generate'], dir)
+    const manifestPath = join(dir, '.everyharness', 'manifest.json')
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    manifest.tool = 'everyharness@0.9.0'
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
+    const yamlPath = join(dir, 'everyharness.yaml')
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'))
+
+    const stale = runCli(['generate', '--check'], dir)
+    expect(stale.status).toBe(3)
+    expect(stale.stderr).toContain(
+      `manifest was generated with everyharness@0.9.0, current CLI is everyharness@${TOOL_VERSION}`,
+    )
   })
 })
