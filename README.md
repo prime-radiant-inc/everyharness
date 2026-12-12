@@ -34,7 +34,35 @@ npx everyharness bump 1.2.3        # set the version everywhere + regenerate (al
 
 ## Continuous Integration
 
-Keep generated files synchronized on every pull request and merge queue with `npx everyharness@<version> check`.
+Keep generated files synchronized on every pull request and merge queue using the read-only GitHub Action (`uses: prime-radiant-inc/everyharness@v1`), or run `npx everyharness@<version> check` directly.
+
+### GitHub Action
+
+Add the Action to a pull-request and merge-queue workflow to fail fast when `everyharness.yaml`, skills, release versions, or generated manifests fall out of sync:
+
+```yaml
+name: everyharness
+on:
+  pull_request: {}
+  merge_group: {}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: prime-radiant-inc/everyharness@v1
+```
+
+`@v1` tracks the latest stable `v1.x.y` release on Linux and macOS runners (`ubuntu-latest`, `macos-latest`; requires Node.js >= 20 and `npm` on `PATH`, preinstalled on GitHub-hosted runners). By default, the Action runs the exact CLI version recorded in `.everyharness/manifest.json` (`>= 1.1.0`), falling back to the Action's own version when no manifest exists or its `tool` field cannot be parsed — avoiding surprise breakage on unrelated PRs from adapter-output changes in newer `1.x` releases while keeping upgrades explicit via `npx everyharness@latest generate`. Because `npx` runs from `$RUNNER_TEMP` outside the checkout, repository `.npmrc` files are not inherited (for private npm mirrors, configure npm globally on the runner or use the plain-CLI recipe below).
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `version` | `''` | CLI version, semver range, or dist-tag (defaults to the version in `.everyharness/manifest.json`, or the Action's own version when no manifest is usable). |
+| `working-directory` | `.` | Plugin root directory. |
 
 ### Without Third-Party Actions (Plain CLI)
 

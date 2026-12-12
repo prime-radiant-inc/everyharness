@@ -10,7 +10,7 @@ machine-maintained; edit rows, never the sentinels.
 <!-- doc-index:begin -->
 | Doc | What | Reader | Class | Owns |
 | --- | --- | --- | --- | --- |
-| `README.md` | usage, CI workflows, config reference (`everyharness.yaml`), CLI commands | user+adopter | evergreen | src/cli.ts, src/config.ts, src/bump.ts, src/validate.ts, src/check.ts, src/test-command.ts, checks/run-checks.sh, schemas/** |
+| `README.md` | usage, CI workflows, config reference (`everyharness.yaml`), CLI commands | user+adopter | evergreen | src/cli.ts, src/config.ts, src/bump.ts, src/validate.ts, src/check.ts, src/test-command.ts, checks/run-checks.sh, schemas/**, action.yml, action/resolve-cli.mjs |
 | `docs/BROCHURE.md` | what everyharness is and who it's for | adopter | evergreen | src/adapters/**, src/cli.ts, src/generate.ts, src/manifest.ts, src/validate.ts, src/init.ts, src/import.ts, src/bump.ts, src/docs-emit.ts, src/bootstrap/generated.ts, checks/run-checks.sh, tests/dogfood.test.ts |
 | `docs/superpowers/specs/2026-08-10-everyharness-design.md` | design spec | — | point-in-time | — |
 | `docs/superpowers/plans/2026-08-10-everyharness-core.md` | plan | — | point-in-time | — |
