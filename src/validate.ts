@@ -21,9 +21,15 @@ const SCHEMA_TARGETS: Array<{ file: string; schema: string; dialect: 'draft7' | 
   { file: 'mcp.json', schema: 'agent-plugins-mcp.schema.json', dialect: '2020' },
 ]
 
+export interface SchemaDiagnostic {
+  file: string
+  message: string
+}
+
 export interface ValidateResult {
   drift: DriftReport
   schemaErrors: string[]
+  schemaDiagnostics: SchemaDiagnostic[]
   ok: boolean
 }
 
@@ -36,7 +42,7 @@ export function validate(root: string): ValidateResult {
   const drift = checkDrift(root)
   const ajv = new Ajv({ strict: false, allErrors: true, logger: false })
   const ajv2020 = new Ajv2020({ strict: false, allErrors: true, logger: false })
-  const schemaErrors: string[] = []
+  const schemaDiagnostics: SchemaDiagnostic[] = []
   for (const target of SCHEMA_TARGETS) {
     const filePath = join(root, target.file)
     if (!existsSync(filePath)) continue
@@ -46,14 +52,21 @@ export function validate(root: string): ValidateResult {
     try {
       data = JSON.parse(readFileSync(filePath, 'utf8'))
     } catch (e) {
-      schemaErrors.push(`${target.file}: ${e instanceof Error ? e.message : String(e)}`)
+      schemaDiagnostics.push({
+        file: target.file,
+        message: `${target.file}: ${e instanceof Error ? e.message : String(e)}`,
+      })
       continue
     }
     if (!check(data)) {
       for (const err of check.errors ?? []) {
-        schemaErrors.push(`${target.file}${err.instancePath}: ${err.message}`)
+        schemaDiagnostics.push({
+          file: target.file,
+          message: `${target.file}${err.instancePath}: ${err.message}`,
+        })
       }
     }
   }
-  return { drift, schemaErrors, ok: drift.clean && schemaErrors.length === 0 }
+  const schemaErrors = schemaDiagnostics.map((d) => d.message)
+  return { drift, schemaErrors, schemaDiagnostics, ok: drift.clean && schemaErrors.length === 0 }
 }

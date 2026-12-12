@@ -12,23 +12,48 @@ The goal: one `everyharness.yaml` as the source of truth, with
 docs, and tests for every supported coding-agent harness (Claude Code, Codex,
 Gemini CLI, Cursor, Copilot CLI, OpenCode, Pi, Kimi Code, Hermes, Devin CLI,
 Factory Droid, Grok Build CLI, Antigravity). Generated files are committed;
-`everyharness validate` catches drift in CI.
+`everyharness check` catches drift in CI.
 
 ## Usage
 
 ```bash
-npx everyharness init       # scaffold a new plugin
-npx everyharness import     # convert an existing Claude-format plugin
-npx everyharness generate   # emit per-harness files from everyharness.yaml
-npx everyharness validate   # drift + schema checks (exit 1 = config error, 3 = drift, 2 = schema)
-npx everyharness matrix     # component-support matrix
-npx everyharness test       # container-backed offline install checks (needs docker; exit 2 = failed checks)
-npx everyharness bump 1.2.3 # set the version everywhere + regenerate (also --check / --audit; reads release:)
+npx everyharness init              # scaffold a new plugin
+npx everyharness import            # convert an existing Claude-format plugin
+npx everyharness generate          # emit per-harness files from everyharness.yaml
+npx everyharness generate --check  # verify generated files and manifest are up to date without writing (exit 3 = stale)
+npx everyharness validate          # manifest drift + schema checks (exit 1 = config error, 3 = drift, 2 = schema)
+npx everyharness check             # validate + bump --check + generate --check in one CI gate (add --format github for annotations; exit 1 = config, 3 = drift/stale, 2 = schema)
+npx everyharness matrix            # component-support matrix
+npx everyharness test              # container-backed offline install checks (needs docker; exit 2 = failed checks)
+npx everyharness bump 1.2.3        # set the version everywhere + regenerate (also --check / --audit; reads release:)
 ```
 
 `everyharness test` runs two offline tiers inside the container: first it parses every generated harness manifest and confirms referenced paths exist, then it performs a **real install** of the plugin into each harness CLI (claude, codex, gemini, opencode, grok, droid, hermes, copilot, pi) and asserts the CLI actually enumerates the plugin's skills — the check that catches a manifest that parses but is wired to the wrong place. Harnesses with no offline enumeration path (kimi, cursor, devin) are reported as `skip`. It pulls ghcr.io/prime-radiant-inc/everyharness-container on first use (large image, ~15GB, linux/amd64) — prefetch with `docker pull` if you want progress control.
 
 **Current status: generation works via 11 adapters covering 12 harnesses (Antigravity, the 13th on the goal list, is still roadmap); `init` scaffolds, `import` converts Claude-format plugins, every generation emits install docs + a support matrix, and `everyharness test` runs offline manifest checks plus real per-harness install + skill-enumeration checks for all harnesses inside the shared container image (ghcr.io/prime-radiant-inc/everyharness-container). The superpowers dogfood test regenerates all eight of superpowers' hand-maintained manifests, semantically identical (JSON key order and formatting are explicitly not compared).**
+
+## Continuous Integration
+
+Keep generated files synchronized on every pull request and merge queue with `npx everyharness@<version> check`.
+
+### Without Third-Party Actions (Plain CLI)
+
+GitHub-hosted Linux and macOS runners (`ubuntu-latest`, `macos-latest`) preinstall Node.js and `npm` — no `actions/setup-node` needed. Pin the same CLI version recorded in `.everyharness/manifest.json` so newer `1.x` adapter updates don't unexpectedly fail unrelated PRs, and pass `--format github` for inline PR annotations:
+
+```yaml
+name: everyharness
+on:
+  pull_request: {}
+  merge_group: {}
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: npx --yes everyharness@1.1.0 check --format github
+```
 
 ## Configuration
 
