@@ -1,9 +1,10 @@
 name: Release
 
-# Push a `vX.Y.Z` tag on a commit on main to publish to npm. The version comes from
+# Push a `vX.Y.Z` tag on a commit on main to stage a release on npm. The version comes from
 # package.json (and TOOL_VERSION in src/generate.ts); the guards below fail the run if the
-# tag disagrees with either, or if the tagged commit isn't on main. Stable `vX.Y.Z` releases
-# also update the corresponding major tag (e.g. `v1`).
+# tag disagrees with either, or if the tagged commit isn't on main. After a maintainer
+# approves the staged version on npm with 2FA, re-run the workflow to update the major tag
+# (e.g. `v1`) for stable `vX.Y.Z` releases.
 on:
   push:
     tags: ["v*.*.*"]
@@ -21,6 +22,8 @@ jobs:
     permissions:
       contents: read
       id-token: write # OIDC for npm trusted publishing + provenance
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -29,8 +32,8 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-      - name: Pin npm (trusted publishing + provenance need >= 11.5.1)
-        run: npm install -g npm@^11.5.1
+      - name: Pin npm (staged trusted publishing + provenance need >= 11.15.0)
+        run: npm install -g npm@^11.15.0
       - name: Guard — tagged commit must be on main
         run: |
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
@@ -46,27 +49,34 @@ jobs:
           if [ "$want" != "$pkg" ] || [ "$want" != "$cli" ]; then
             echo "::error::tag $GITHUB_REF_NAME, package.json $pkg, CLI $cli must all agree"; exit 1
           fi
-          echo "publishing version $want"
-      - name: Publish to npm (OIDC trusted publishing)
-        # Tokenless: the first publish (package creation) is a one-time MANUAL publish from a
-        # maintainer's machine; every CI release after authenticates via the configured Trusted
-        # Publisher. prepublishOnly re-runs build + tests. Prerelease tags → `next` dist-tag.
+          echo "releasing version $want"
+      - name: Stage publish to npm (OIDC trusted publishing)
+        id: publish
+        # Tokenless: authenticates via the configured Trusted Publisher on npmjs.com.
+        # Staged publishing queues the package for human 2FA approval before going live.
+        # prepublishOnly re-runs build + tests. Prerelease tags → `next` dist-tag.
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           DIST_TAG="latest"; case "$VERSION" in *-*) DIST_TAG="next";; esac
           rm -f "$HOME/.npmrc"
-          # Idempotent: a re-fired tag skips an already-published version instead of failing.
+          # Idempotent: once the version is live on npm, skip staging so a re-run
+          # after 2FA approval promotes the major tag without re-uploading.
           # Guard on non-empty output (npm view's exit code for a missing version varies).
           if [ -n "$(npm view "everyharness@$VERSION" version 2>/dev/null)" ]; then
             echo "everyharness@$VERSION already published — skipping"
+            echo "published=true" >> "$GITHUB_OUTPUT"
           else
-            npm publish --tag "$DIST_TAG"
+            npm stage publish --tag "$DIST_TAG"
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            if [ "$DIST_TAG" = "latest" ]; then
+              echo "::notice::everyharness@$VERSION staged on npm. Approve it on npmjs.com (or via 'npm stage approve'), then re-run this workflow to update the major tag."
+            fi
           fi
 
   major-tag:
     runs-on: ubuntu-24.04
     needs: publish
-    if: "!contains(github.ref_name, '-')"
+    if: "!contains(github.ref_name, '-') && needs.publish.outputs.published == 'true'"
     permissions:
       contents: write
     concurrency:
