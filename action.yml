@@ -1,0 +1,31 @@
+name: everyharness
+description: Check everyharness plugin files, schemas, and release versions
+inputs:
+  version:
+    description: everyharness CLI version, semver range, or dist-tag (defaults to the version recorded in .everyharness/manifest.json, or this Action's version if no manifest is usable)
+    required: false
+    default: ''
+  working-directory:
+    description: Plugin root directory
+    required: false
+    default: '.'
+runs:
+  using: composite
+  steps:
+    - name: Run everyharness check
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        if ! command -v node >/dev/null 2>&1 || ! command -v npx >/dev/null 2>&1; then
+          echo "::error::everyharness Action requires Node.js (>= 20) and npm/npx on PATH (add actions/setup-node on minimal or container runners)."
+          exit 1
+        fi
+        target_dir=$(node -p 'require("node:path").resolve(process.env.INPUT_WORKING_DIRECTORY || ".")')
+        pkg=$(node "$GITHUB_ACTION_PATH/action/resolve-cli.mjs" "$target_dir")
+        # Run npx outside the checkout so it neither inherits a repo .npmrc
+        # nor collides with a checkout whose own package.json is named everyharness.
+        cd "${RUNNER_TEMP:-/tmp}"
+        npm_config_ignore_scripts=true npx --yes --package="$pkg" -- everyharness check --format github --dir "$target_dir"
