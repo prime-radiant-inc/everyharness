@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import { readFileSync, existsSync, mkdirSync, writeFileSync, statSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { ConfigError } from './config.js'
-import type { FileSet } from './fileset.js'
+import { resolveSafePath, type FileSet } from './fileset.js'
 
 export const MANIFEST_PATH = '.everyharness/manifest.json'
 
@@ -35,14 +35,27 @@ export function loadManifest(root: string): GenerationManifest | undefined {
     throw new ConfigError(`${MANIFEST_PATH} is not valid JSON: ${(e as Error).message}`, [], { cause: e })
   }
   const m = manifest as GenerationManifest
-  if (typeof m !== 'object' || m === null || typeof m.files !== 'object' || m.files === null) {
+  if (
+    typeof m !== 'object' ||
+    m === null ||
+    typeof m.files !== 'object' ||
+    m.files === null ||
+    Array.isArray(m.files)
+  ) {
     throw new ConfigError(`${MANIFEST_PATH} has an unrecognized format — regenerate with \`everyharness generate\``)
+  }
+  for (const [path, entry] of Object.entries(m.files)) {
+    if (typeof entry !== 'object' || entry === null || typeof (entry as ManifestEntry).sha256 !== 'string') {
+      throw new ConfigError(
+        `${MANIFEST_PATH} has an invalid entry for ${path} — regenerate with \`everyharness generate\``,
+      )
+    }
   }
   return m
 }
 
-export function saveManifest(root: string, files: FileSet, toolVersion: string): void {
-  const manifest: GenerationManifest = {
+export function buildManifest(files: FileSet, toolVersion: string): GenerationManifest {
+  return {
     schema: 1,
     tool: `everyharness@${toolVersion}`,
     files: Object.fromEntries(
@@ -51,6 +64,10 @@ export function saveManifest(root: string, files: FileSet, toolVersion: string):
         .map((f) => [f.path, { sha256: sha256(f.content), ...(f.executable ? { executable: true as const } : {}) }]),
     ),
   }
+}
+
+export function saveManifest(root: string, files: FileSet, toolVersion: string): void {
+  const manifest = buildManifest(files, toolVersion)
   const abs = join(root, MANIFEST_PATH)
   mkdirSync(dirname(abs), { recursive: true })
   writeFileSync(abs, JSON.stringify(manifest, null, 2) + '\n')
@@ -62,22 +79,36 @@ export interface DriftReport {
   clean: boolean
 }
 
-export function checkDrift(root: string, opts: { checkExecBit?: boolean } = {}): DriftReport {
+export function compareManifestEntries(
+  root: string,
+  entries: Record<string, ManifestEntry>,
+  opts: { checkExecBit?: boolean } = {},
+): DriftReport {
   const checkExecBit = opts.checkExecBit ?? process.platform !== 'win32'
+  const rootAbs = resolve(root)
+  const missing: string[] = []
+  const modified: string[] = []
+  for (const [path, entry] of Object.entries(entries)) {
+    const filePath = resolveSafePath(rootAbs, path)
+    if (!filePath) {
+      throw new ConfigError(`${MANIFEST_PATH} contains unsafe path: ${path} — regenerate with \`everyharness generate\``)
+    }
+    if (!existsSync(filePath)) {
+      missing.push(path)
+    } else if (
+      sha256(readFileSync(filePath, 'utf8')) !== entry.sha256 ||
+      (checkExecBit && isExecutable(filePath) !== Boolean(entry.executable))
+    ) {
+      modified.push(path)
+    }
+  }
+  return { missing, modified, clean: missing.length === 0 && modified.length === 0 }
+}
+
+export function checkDrift(root: string, opts: { checkExecBit?: boolean } = {}): DriftReport {
   const manifest = loadManifest(root)
   if (!manifest) {
     throw new ConfigError(`no generation manifest at ${MANIFEST_PATH} — run \`everyharness generate\` first`)
   }
-  const missing: string[] = []
-  const modified: string[] = []
-  for (const [path, entry] of Object.entries(manifest.files)) {
-    const filePath = join(root, path)
-    if (!existsSync(filePath)) missing.push(path)
-    else if (
-      sha256(readFileSync(filePath, 'utf8')) !== entry.sha256 ||
-      (checkExecBit && isExecutable(filePath) !== Boolean(entry.executable))
-    )
-      modified.push(path)
-  }
-  return { missing, modified, clean: missing.length === 0 && modified.length === 0 }
+  return compareManifestEntries(root, manifest.files, opts)
 }

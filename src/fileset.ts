@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync, chmodSync } from 'node:fs'
+import { mkdirSync, writeFileSync, chmodSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, resolve, sep } from 'node:path'
 import { ConfigError } from './config.js'
 
@@ -9,22 +9,33 @@ export interface GeneratedFile {
 }
 export type FileSet = GeneratedFile[]
 
+export function resolveSafePath(rootAbs: string, relPath: string): string | undefined {
+  if (isAbsolute(relPath)) return undefined
+  const abs = resolve(rootAbs, relPath)
+  return abs.startsWith(rootAbs + sep) ? abs : undefined
+}
+
 export function writeFileSet(root: string, files: FileSet): void {
   const rootAbs = resolve(root)
   const resolved = files.map((file) => {
-    if (isAbsolute(file.path)) {
-      throw new ConfigError(`generated file path must be relative to plugin root: ${file.path}`)
-    }
-    const abs = resolve(root, file.path)
-    if (!abs.startsWith(rootAbs + sep)) {
-      throw new ConfigError(`generated file path escapes plugin root: ${file.path}`)
+    const abs = resolveSafePath(rootAbs, file.path)
+    if (!abs) {
+      const reason = isAbsolute(file.path) ? 'must be relative to plugin root' : 'escapes plugin root'
+      throw new ConfigError(`generated file path ${reason}: ${file.path}`)
     }
     return { file, abs }
   })
   for (const { file, abs } of resolved) {
     mkdirSync(dirname(abs), { recursive: true })
     writeFileSync(abs, file.content)
-    if (file.executable) chmodSync(abs, 0o755)
+    if (file.executable) {
+      chmodSync(abs, 0o755)
+    } else {
+      const mode = statSync(abs).mode
+      if ((mode & 0o111) !== 0) {
+        chmodSync(abs, mode & ~0o111)
+      }
+    }
   }
 }
 

@@ -1,8 +1,17 @@
 import { rmSync, rmdirSync, readdirSync, readFileSync, existsSync, statSync } from 'node:fs'
-import { dirname, join, resolve, isAbsolute, sep } from 'node:path'
-import { buildModel } from './model.js'
-import { writeFileSet, type FileSet, type GeneratedFile } from './fileset.js'
-import { saveManifest, loadManifest, sha256, type GenerationManifest } from './manifest.js'
+import { dirname, resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import { buildModel, type PluginModel } from './model.js'
+import { resolveSafePath, writeFileSet, type FileSet, type GeneratedFile } from './fileset.js'
+import {
+  MANIFEST_PATH,
+  buildManifest,
+  compareManifestEntries,
+  saveManifest,
+  loadManifest,
+  sha256,
+  type GenerationManifest,
+} from './manifest.js'
 import { adapters, type HarnessAdapter } from './adapters/index.js'
 import { emitDocs, injectReadme } from './docs-emit.js'
 import { ConfigError, type EveryharnessConfig } from './config.js'
@@ -15,6 +24,19 @@ export interface GenerateResult {
   adaptersRun: string[]
   pruned: string[]
   readmeInjected: boolean
+}
+
+export interface CheckGenerateResult {
+  fresh: boolean
+  missingManifest: boolean
+  added: string[]
+  modified: string[]
+  pruned: string[]
+  manifestMismatch: boolean
+  readmeOutdated: boolean
+  priorTool?: string
+  expectedTool: string
+  warnings: string[]
 }
 
 function isSourcePath(path: string, config: EveryharnessConfig): boolean {
@@ -59,11 +81,10 @@ function mergeFiles(
   }
 }
 
-export function generate(
+function computeGeneration(
   root: string,
-  adapterList: HarnessAdapter[] = adapters,
-  opts: { force?: boolean } = {},
-): GenerateResult {
+  adapterList: HarnessAdapter[],
+): { model: PluginModel; active: HarnessAdapter[]; files: FileSet; warnings: string[] } {
   const model = buildModel(root)
   const excluded = new Set(model.config.harnesses.exclude)
   const active = adapterList.filter((a) => !excluded.has(a.name))
@@ -76,22 +97,16 @@ export function generate(
     warnings.push(...result.warnings.map((w) => `[${adapter.name}] ${w}`))
   }
   mergeFiles(byPath, 'docs', emitDocs(model, active), model.config)
-  const files: FileSet = [...byPath.values()].map((v) => v.file)
+  return { model, active, files: [...byPath.values()].map((v) => v.file), warnings }
+}
 
-  // A corrupt manifest shouldn't dead-end generate the way it does validate:
-  // recover by treating this run as if there were no prior manifest at all, and
-  // skip pruning (we have no record of what to prune). validate() still fails
-  // loudly on the same corruption — regenerating is the recovery path.
-  let prior: GenerationManifest | undefined
-  try {
-    prior = loadManifest(root)
-  } catch (e) {
-    if (!(e instanceof ConfigError)) throw e
-    warnings.push(`ignoring unreadable generation manifest (${e.message}); skipping prune for this run`)
-    prior = undefined
-  }
-  const rootAbs = resolve(root)
-
+function warnStrayMcpJson(
+  root: string,
+  config: EveryharnessConfig,
+  files: FileSet,
+  prior: GenerationManifest | undefined,
+  warnings: string[],
+): void {
   // A plain `mcp.json` at the plugin root is the Agent Plugins 1.0 on-disk
   // name, not everyharness's MCP source default (`.mcp.json`). If one is
   // sitting there unrecognized — not something an adapter emitted this run,
@@ -101,17 +116,22 @@ export function generate(
   // Only applies when the user hasn't customized components.mcp away from
   // that default; an explicit `components.mcp: mcp.json` means this path IS
   // the intended source, not a stray file.
-  if (model.config.components.mcp === '.mcp.json') {
-    const strayAbs = resolve(root, 'mcp.json')
-    const inNewFiles = files.some((f) => f.path === 'mcp.json')
-    const inPriorManifest = prior !== undefined && Object.prototype.hasOwnProperty.call(prior.files, 'mcp.json')
-    if (!inNewFiles && !inPriorManifest && existsSync(strayAbs) && statSync(strayAbs).isFile()) {
-      warnings.push(
-        'found mcp.json at the plugin root; the source MCP default is .mcp.json — rename it if it is your MCP config',
-      )
-    }
+  if (config.components.mcp !== '.mcp.json') return
+  const strayAbs = resolve(root, 'mcp.json')
+  const inNewFiles = files.some((f) => f.path === 'mcp.json')
+  const inPriorManifest = prior !== undefined && Object.prototype.hasOwnProperty.call(prior.files, 'mcp.json')
+  if (!inNewFiles && !inPriorManifest && existsSync(strayAbs) && statSync(strayAbs).isFile()) {
+    warnings.push(
+      'found mcp.json at the plugin root; the source MCP default is .mcp.json — rename it if it is your MCP config',
+    )
   }
+}
 
+function checkUnownedConflicts(
+  root: string,
+  files: FileSet,
+  prior: GenerationManifest | undefined,
+): void {
   // Refuse to clobber files that already exist on disk but weren't produced by a
   // prior everyharness run — e.g. a hand-written GEMINI.md dropped in before the
   // first `generate`. A file absent from the prior manifest (or with no prior
@@ -132,7 +152,8 @@ export function generate(
     if (readFileSync(abs, 'utf8') === file.content) continue
     conflicts.push(file.path)
   }
-  if (conflicts.length > 0 && !opts.force) {
+
+  if (conflicts.length > 0) {
     // package.json is npm-standard, hand-authored territory for most
     // projects, and everyharness doesn't merge into it -- generate() only
     // ever emits a full replacement (opencode/pi's nodePackageManifest).
@@ -142,39 +163,75 @@ export function generate(
       ? ' — note: package.json merging is not yet supported; either exclude the opencode and pi adapters (harnesses.exclude) or move your package.json fields into the generated one manually. --force will REPLACE your package.json entirely.'
       : ''
     throw new ConfigError(
-      `refusing to overwrite existing file(s) not created by everyharness: ${conflicts.join(', ')} (re-run with --force to overwrite)${packageJsonNote}`,
+      `refusing to overwrite existing file(s) not created by everyharness: ${conflicts.join(', ')} (run \`everyharness generate --force\` to overwrite)${packageJsonNote}`,
     )
+  }
+}
+
+function findPrunableFiles(
+  rootAbs: string,
+  prior: GenerationManifest | undefined,
+  files: FileSet,
+  warnings: string[],
+): Array<{ path: string; abs: string }> {
+  if (!prior) return []
+  const newPaths = new Set(files.map((f) => f.path))
+  const prunable: Array<{ path: string; abs: string }> = []
+
+  for (const [path, entry] of Object.entries(prior.files)) {
+    if (newPaths.has(path)) continue
+
+    // Skip and warn if path is unsafe (absolute or escapes root)
+    const abs = resolveSafePath(rootAbs, path)
+    if (!abs) {
+      warnings.push(`ignoring manifest entry with unsafe path ${path}`)
+      continue
+    }
+
+    if (!existsSync(abs)) continue
+    if (sha256(readFileSync(abs, 'utf8')) === entry.sha256) {
+      prunable.push({ path, abs })
+    } else {
+      warnings.push(`stale generated file ${path} was hand-modified; delete it or move changes into everyharness.yaml`)
+    }
+  }
+  return prunable
+}
+
+export function generate(
+  root: string,
+  adapterList: HarnessAdapter[] = adapters,
+  opts: { force?: boolean } = {},
+): GenerateResult {
+  const { model, active, files, warnings } = computeGeneration(root, adapterList)
+
+  // A corrupt manifest shouldn't dead-end generate the way it does validate:
+  // recover by treating this run as if there were no prior manifest at all, and
+  // skip pruning (we have no record of what to prune). validate() still fails
+  // loudly on the same corruption — regenerating is the recovery path.
+  let prior: GenerationManifest | undefined
+  try {
+    prior = loadManifest(root)
+  } catch (e) {
+    if (!(e instanceof ConfigError)) throw e
+    warnings.push(`ignoring unreadable generation manifest (${e.message}); skipping prune for this run`)
+    prior = undefined
+  }
+  const rootAbs = resolve(root)
+
+  warnStrayMcpJson(root, model.config, files, prior, warnings)
+  if (!opts.force) {
+    checkUnownedConflicts(root, files, prior)
   }
 
   const pruned: string[] = []
-  if (prior) {
-    const newPaths = new Set(files.map((f) => f.path))
-    for (const [path, entry] of Object.entries(prior.files)) {
-      if (newPaths.has(path)) continue
-
-      // Skip and warn if path is unsafe (absolute or escapes root)
-      if (isAbsolute(path)) {
-        warnings.push(`ignoring manifest entry with unsafe path ${path}`)
-        continue
-      }
-      const abs = resolve(root, path)
-      if (!abs.startsWith(rootAbs + sep)) {
-        warnings.push(`ignoring manifest entry with unsafe path ${path}`)
-        continue
-      }
-
-      if (!existsSync(abs)) continue
-      if (sha256(readFileSync(abs, 'utf8')) === entry.sha256) {
-        rmSync(abs)
-        pruned.push(path)
-        let parent = dirname(abs)
-        while (resolve(parent) !== rootAbs && existsSync(parent) && readdirSync(parent).length === 0) {
-          rmdirSync(parent)
-          parent = dirname(parent)
-        }
-      } else {
-        warnings.push(`stale generated file ${path} was hand-modified; delete it or move changes into everyharness.yaml`)
-      }
+  for (const { path, abs } of findPrunableFiles(rootAbs, prior, files, warnings)) {
+    rmSync(abs)
+    pruned.push(path)
+    let parent = dirname(abs)
+    while (resolve(parent) !== rootAbs && existsSync(parent) && readdirSync(parent).length === 0) {
+      rmdirSync(parent)
+      parent = dirname(parent)
     }
   }
 
@@ -187,4 +244,101 @@ export function generate(
   if (readme.warning) warnings.push(readme.warning)
 
   return { files, warnings, adaptersRun: active.map((a) => a.name), pruned, readmeInjected: readme.injected }
+}
+
+export function checkGenerate(
+  root: string,
+  adapterList: HarnessAdapter[] = adapters,
+  opts: { checkExecBit?: boolean } = {},
+): CheckGenerateResult {
+  const { model, active, files, warnings } = computeGeneration(root, adapterList)
+  const rootAbs = resolve(root)
+  // Unlike generate() (which recovers from a corrupt manifest by rewriting it),
+  // checkGenerate() lets ConfigError propagate (exit 1) so corrupt JSON is
+  // flagged as a broken manifest (matching validate) rather than routine staleness.
+  const prior = loadManifest(root)
+
+  warnStrayMcpJson(root, model.config, files, prior, warnings)
+  checkUnownedConflicts(root, files, prior)
+
+  const expected = buildManifest(files, TOOL_VERSION)
+  const missingManifest = prior === undefined
+  const manifestMismatch =
+    prior !== undefined &&
+    (prior.schema !== expected.schema || !isDeepStrictEqual(prior.files, expected.files))
+
+  const comparison = compareManifestEntries(root, expected.files, opts)
+  const added = [...comparison.missing].sort()
+  const modified = [...comparison.modified].sort()
+  const pruned = findPrunableFiles(rootAbs, prior, files, warnings)
+    .map((item) => item.path)
+    .sort()
+
+  const readme = injectReadme(root, model, active, { dryRun: true })
+  if (readme.warning) warnings.push(readme.warning)
+  const readmeOutdated = readme.injected
+
+  const fresh =
+    !missingManifest &&
+    !manifestMismatch &&
+    added.length === 0 &&
+    modified.length === 0 &&
+    pruned.length === 0 &&
+    !readmeOutdated
+
+  return {
+    fresh,
+    missingManifest,
+    added,
+    modified,
+    pruned,
+    manifestMismatch,
+    readmeOutdated,
+    priorTool: prior?.tool,
+    expectedTool: expected.tool,
+    warnings,
+  }
+}
+
+const TOOL_SEMVER_RE = /^everyharness@(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/
+
+export function isOlderToolVersion(priorTool: string, expectedTool: string): boolean {
+  const prior = TOOL_SEMVER_RE.exec(priorTool)
+  const expected = TOOL_SEMVER_RE.exec(expectedTool)
+  if (!prior || !expected) return false
+  for (let i = 1; i <= 3; i++) {
+    const a = Number(prior[i])
+    const b = Number(expected[i])
+    if (a !== b) return a < b
+  }
+  return Boolean(prior[4]) && !expected[4]
+}
+
+export function formatStaleLines(result: CheckGenerateResult): string[] {
+  const lines: string[] = []
+  const hasFileDiffs = result.added.length > 0 || result.modified.length > 0 || result.pruned.length > 0
+  if (result.missingManifest) {
+    lines.push(`stale: missing generation manifest (${MANIFEST_PATH}) (run \`everyharness generate\`)`)
+  } else if (result.manifestMismatch && !hasFileDiffs) {
+    lines.push(`stale: ${MANIFEST_PATH} entries do not match expected generation (run \`everyharness generate\`)`)
+  }
+  for (const p of result.added) {
+    lines.push(`stale: ${p} needs to be generated (run \`everyharness generate\`)`)
+  }
+  for (const p of result.modified) {
+    lines.push(`stale: ${p} is out of date (run \`everyharness generate\`)`)
+  }
+  for (const p of result.pruned) {
+    lines.push(`stale: ${p} would be pruned (run \`everyharness generate\`)`)
+  }
+  if (result.readmeOutdated) {
+    lines.push('stale: README.md install section is out of date (run `everyharness generate`)')
+  }
+  if (lines.length > 0 && result.priorTool && result.priorTool !== result.expectedTool) {
+    const advice = isOlderToolVersion(result.priorTool, result.expectedTool)
+      ? ` (run \`npx ${result.expectedTool} generate\`)`
+      : ''
+    lines.push(`stale: manifest was generated with ${result.priorTool}, current CLI is ${result.expectedTool}${advice}`)
+  }
+  return lines
 }

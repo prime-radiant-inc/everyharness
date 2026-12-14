@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest'
-import { cpSync, mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { cpSync, mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
-import { generate } from '../src/generate.js'
+import { generate, checkGenerate, formatStaleLines, type CheckGenerateResult } from '../src/generate.js'
+import { injectReadme } from '../src/docs-emit.js'
+import { buildModel } from '../src/model.js'
+import { ConfigError } from '../src/config.js'
 import { MANIFEST_PATH, checkDrift } from '../src/manifest.js'
 import type { HarnessAdapter } from '../src/adapters/index.js'
 import { opencode } from '../src/adapters/opencode.js'
@@ -378,5 +381,210 @@ describe('generate', () => {
     writeFileSync(join(dir, 'GEMINI.md'), generatedGeminiContent)
     expect(() => generate(dir)).not.toThrow()
     expect(existsSync(join(dir, MANIFEST_PATH))).toBe(true)
+  })
+})
+
+describe('checkGenerate', () => {
+  it('returns fresh on a freshly generated fixture without mutating disk', () => {
+    const dir = freshFixture()
+    generate(dir)
+    const beforeManifest = readFileSync(join(dir, MANIFEST_PATH), 'utf8')
+    const beforeReadme = readFileSync(join(dir, 'README.md'), 'utf8')
+
+    expect(checkGenerate(dir)).toMatchObject({
+      fresh: true,
+      missingManifest: false,
+      added: [],
+      modified: [],
+      pruned: [],
+      manifestMismatch: false,
+      readmeOutdated: false,
+    })
+    expect(readFileSync(join(dir, MANIFEST_PATH), 'utf8')).toBe(beforeManifest)
+    expect(readFileSync(join(dir, 'README.md'), 'utf8')).toBe(beforeReadme)
+  })
+
+  it('ignores tool-version-only differences in the manifest', () => {
+    const dir = freshFixture()
+    generate(dir)
+    const manifestPath = join(dir, MANIFEST_PATH)
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    manifest.tool = 'everyharness@0.9.0'
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
+
+    expect(checkGenerate(dir).fresh).toBe(true)
+  })
+
+  it('detects omitted manifest entries even when files on disk match', () => {
+    const dir = freshFixture()
+    generate(dir)
+    const manifestPath = join(dir, MANIFEST_PATH)
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    delete manifest.files['GEMINI.md']
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
+
+    expect(checkGenerate(dir)).toMatchObject({ fresh: false, manifestMismatch: true })
+  })
+
+  it('detects config, prune, and README staleness without mutating disk', () => {
+    const dir = freshFixture()
+    generate(dir)
+    const manifestPath = join(dir, MANIFEST_PATH)
+    const yamlPath = join(dir, 'everyharness.yaml')
+    writeFileSync(yamlPath, readFileSync(yamlPath, 'utf8').replace('harnesses:\n', 'harnesses:\n  exclude: [gemini]\n'))
+    const beforeManifest = readFileSync(manifestPath, 'utf8')
+    const beforeReadme = readFileSync(join(dir, 'README.md'), 'utf8')
+
+    const stale = checkGenerate(dir)
+    expect(stale).toMatchObject({ fresh: false, readmeOutdated: true })
+    expect(stale.pruned).toContain('GEMINI.md')
+    expect(readFileSync(manifestPath, 'utf8')).toBe(beforeManifest)
+    expect(readFileSync(join(dir, 'README.md'), 'utf8')).toBe(beforeReadme)
+  })
+
+  it('detects SKILL.md edits without mutating disk', () => {
+    const dir = freshFixture()
+    generate(dir)
+    const skillPath = join(dir, 'skills/greeting/SKILL.md')
+    writeFileSync(skillPath, readFileSync(skillPath, 'utf8').replace('name: greeting', 'name: greeting-renamed'))
+    const beforeMuse = readFileSync(join(dir, '.muse-plugin/plugin.json'), 'utf8')
+
+    expect(checkGenerate(dir).modified).toContain('.muse-plugin/plugin.json')
+    expect(readFileSync(join(dir, '.muse-plugin/plugin.json'), 'utf8')).toBe(beforeMuse)
+  })
+
+  it('detects hand-modified generated files', () => {
+    const dir = freshFixture()
+    generate(dir)
+    writeFileSync(join(dir, 'GEMINI.md'), 'hand-edited\n')
+
+    expect(checkGenerate(dir).modified).toContain('GEMINI.md')
+  })
+
+  it('detects missing generated files', () => {
+    const dir = freshFixture()
+    generate(dir)
+    rmSync(join(dir, 'GEMINI.md'))
+
+    expect(checkGenerate(dir).added).toContain('GEMINI.md')
+  })
+
+  it('detects POSIX executable bit drift and respects checkExecBit: false', () => {
+    const dir = freshFixture()
+    generate(dir)
+    chmodSync(join(dir, 'hooks/everyharness/session-start'), 0o644)
+
+    expect(checkGenerate(dir).modified).toContain('hooks/everyharness/session-start')
+    expect(checkGenerate(dir, undefined, { checkExecBit: false }).fresh).toBe(true)
+  })
+
+  it('detects missing generation manifest', () => {
+    const dir = freshFixture()
+    generate(dir)
+    rmSync(join(dir, MANIFEST_PATH))
+
+    expect(checkGenerate(dir)).toMatchObject({ fresh: false, missingManifest: true })
+  })
+
+  it('injectReadme supports dryRun without mutating README.md', () => {
+    const dir = freshFixture()
+    const before = readFileSync(join(dir, 'README.md'), 'utf8')
+
+    expect(injectReadme(dir, buildModel(dir), [opencode], { dryRun: true })).toEqual({ injected: true })
+    expect(readFileSync(join(dir, 'README.md'), 'utf8')).toBe(before)
+  })
+
+  it('throws ConfigError on unowned file conflicts', () => {
+    const dir = freshFixture()
+    writeFileSync(join(dir, 'GEMINI.md'), 'hand-written\n')
+
+    expect(() => checkGenerate(dir)).toThrow(ConfigError)
+  })
+
+  it('clears accidental executable bit on a non-executable generated file when regenerating', () => {
+    const dir = freshFixture()
+    generate(dir)
+    chmodSync(join(dir, 'GEMINI.md'), 0o755)
+    expect(checkGenerate(dir).modified).toContain('GEMINI.md')
+
+    generate(dir)
+    expect(checkGenerate(dir).fresh).toBe(true)
+  })
+
+  it('throws ConfigError on corrupt manifest JSON (matching validate exit 1)', () => {
+    const dir = freshFixture()
+    generate(dir)
+    writeFileSync(join(dir, MANIFEST_PATH), 'not json')
+
+    expect(() => checkGenerate(dir)).toThrow(ConfigError)
+  })
+
+  it('warns and marks manifest stale on unsafe manifest paths just like generate', () => {
+    const dir = freshFixture()
+    generate(dir)
+    const manifestPath = join(dir, MANIFEST_PATH)
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    manifest.files['../escape.txt'] = { sha256: '0'.repeat(64) }
+    writeFileSync(manifestPath, JSON.stringify(manifest))
+
+    const result = checkGenerate(dir)
+    expect(result.fresh).toBe(false)
+    expect(result.manifestMismatch).toBe(true)
+    expect(result.warnings.join('\n')).toMatch(/ignoring manifest entry with unsafe path \.\.\/escape\.txt/)
+  })
+})
+
+describe('formatStaleLines', () => {
+  const baseResult: CheckGenerateResult = {
+    fresh: false,
+    missingManifest: false,
+    added: [],
+    modified: [],
+    pruned: [],
+    manifestMismatch: false,
+    readmeOutdated: false,
+    priorTool: 'everyharness@1.1.0',
+    expectedTool: 'everyharness@1.1.0',
+    warnings: [],
+  }
+
+  it('reports missing manifest wording when no manifest exists', () => {
+    const lines = formatStaleLines({ ...baseResult, missingManifest: true, priorTool: undefined })
+    expect(lines).toEqual([`stale: missing generation manifest (${MANIFEST_PATH}) (run \`everyharness generate\`)`])
+  })
+
+  it('drops the manifest-mismatch line when per-file diffs already explain staleness', () => {
+    const withFiles = formatStaleLines({ ...baseResult, manifestMismatch: true, modified: ['GEMINI.md'] })
+    expect(withFiles).toEqual(['stale: GEMINI.md is out of date (run `everyharness generate`)'])
+
+    const manifestOnly = formatStaleLines({ ...baseResult, manifestMismatch: true })
+    expect(manifestOnly).toEqual([
+      `stale: ${MANIFEST_PATH} entries do not match expected generation (run \`everyharness generate\`)`,
+    ])
+  })
+
+  it('omits skew line when versions match, suggests upgrade when manifest is older, and avoids downgrade advice when manifest is newer', () => {
+    const same = formatStaleLines({ ...baseResult, modified: ['GEMINI.md'] })
+    expect(same.some((l) => l.includes('manifest was generated with'))).toBe(false)
+
+    const older = formatStaleLines({
+      ...baseResult,
+      modified: ['GEMINI.md'],
+      priorTool: 'everyharness@1.0.0',
+      expectedTool: 'everyharness@1.1.0',
+    })
+    expect(older.at(-1)).toBe(
+      'stale: manifest was generated with everyharness@1.0.0, current CLI is everyharness@1.1.0 (run `npx everyharness@1.1.0 generate`)',
+    )
+
+    const newer = formatStaleLines({
+      ...baseResult,
+      modified: ['GEMINI.md'],
+      priorTool: 'everyharness@2.0.0',
+      expectedTool: 'everyharness@1.1.0',
+    })
+    expect(newer.at(-1)).toBe(
+      'stale: manifest was generated with everyharness@2.0.0, current CLI is everyharness@1.1.0',
+    )
   })
 })

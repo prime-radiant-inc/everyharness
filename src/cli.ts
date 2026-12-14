@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { Command } from 'commander'
-import { generate, TOOL_VERSION } from './generate.js'
+import { generate, checkGenerate, formatStaleLines, TOOL_VERSION } from './generate.js'
 import { validate } from './validate.js'
 import { renderMatrix } from './matrix.js'
 import { init } from './init.js'
@@ -97,7 +97,21 @@ program
   .description('Generate per-harness plugin files from everyharness.yaml')
   .option('--dir <path>', 'plugin root directory', '.')
   .option('--force', 'overwrite existing files not created by everyharness', false)
-  .action((opts: { dir: string; force: boolean }) => {
+  .option('--check', 'check whether generated files and manifest are up to date without writing (exit 3 = stale)', false)
+  .action((opts: { dir: string; force: boolean; check: boolean }) => {
+    if (opts.check && opts.force) {
+      throw new ConfigError('generate: --check and --force cannot be used together')
+    }
+    if (opts.check) {
+      const result = checkGenerate(opts.dir)
+      for (const warning of result.warnings) console.warn(`warning: ${warning}`)
+      if (!result.fresh) {
+        for (const line of formatStaleLines(result)) console.error(line)
+        process.exit(3)
+      }
+      console.log('generate --check: fresh')
+      return
+    }
     const result = generate(opts.dir, undefined, { force: opts.force })
     for (const warning of result.warnings) console.warn(`warning: ${warning}`)
     if (result.pruned.length > 0) {
