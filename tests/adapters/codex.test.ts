@@ -75,5 +75,47 @@ describe('codex adapter with harnesses.codex.manifest', () => {
     const result = codex.emit(overrideModel)
     const manifest = JSON.parse(result.files.find((f) => f.path === '.codex-plugin/plugin.json')!.content)
     expect(manifest.interface.displayName).toBe('Demo')
+    expect(codex.installDoc!(overrideModel)).toContain('empty `hooks` object')
+  })
+
+  it('installDoc reflects a string hooks override instead of claiming an empty hooks object', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eh-codex-hooks-str-'))
+    writeFileSync(
+      join(dir, 'everyharness.yaml'),
+      [
+        'name: hooks-override',
+        'version: 1.0.0',
+        'description: codex hooks path override fixture',
+        'harnesses:',
+        '  codex:',
+        '    manifest:',
+        '      hooks: ./hooks/hooks.json',
+      ].join('\n'),
+    )
+    const overrideModel = buildModel(dir)
+    const doc = codex.installDoc!(overrideModel)
+    expect(doc).not.toContain('empty `hooks` object')
+    expect(doc).toContain('`hooks` set to `./hooks/hooks.json`')
+    expect(doc).toContain('harnesses.codex.manifest.hooks')
+  })
+
+  it('installDoc reflects hooks deletion when harnesses.codex.manifest.hooks is null', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eh-codex-hooks-null-'))
+    writeFileSync(
+      join(dir, 'everyharness.yaml'),
+      [
+        'name: hooks-omitted',
+        'version: 1.0.0',
+        'description: codex hooks delete sentinel fixture',
+        'harnesses:',
+        '  codex:',
+        '    manifest:',
+        '      hooks: null',
+      ].join('\n'),
+    )
+    const overrideModel = buildModel(dir)
+    const doc = codex.installDoc!(overrideModel)
+    expect(doc).not.toContain('empty `hooks` object')
+    expect(doc).toContain('`hooks` omitted via `harnesses.codex.manifest.hooks`')
   })
 })
