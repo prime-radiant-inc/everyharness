@@ -1,7 +1,7 @@
 # everyharness
 
 > [!NOTE]
-> **v1.0.0.** The v1 feature set is complete: eleven harness adapters, init/import, generated install docs, and container-backed install checks. The `everyharness.yaml` schema and the generation-manifest format are stable as of 1.0. Not yet published to npm; install is clone-and-build (see [docs/BROCHURE.md](docs/BROCHURE.md), Getting started).
+> **v1.1.0.** `everyharness` is published on npm (`npx everyharness`). The `everyharness.yaml` schema and generation-manifest format remain stable across 1.x. In CI, `everyharness check` catches config, schema, release-version, and generation-freshness drift in one command, and `uses: prime-radiant-inc/everyharness@v1` runs it as a read-only GitHub Action (see [docs/BROCHURE.md](docs/BROCHURE.md) for background).
 
 Generate a coding-agent plugin for every harness from one config file.
 
