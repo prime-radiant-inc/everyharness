@@ -1,8 +1,20 @@
 import { existsSync, writeFileSync, mkdirSync } from 'node:fs'
 import { basename, resolve, join } from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { stringify } from 'yaml'
 import { generate } from './generate.js'
 import { ConfigError } from './config.js'
+
+function gitAuthor(): { name: string; email?: string } | undefined {
+  try {
+    const nameRes = spawnSync('git', ['config', 'user.name'], { encoding: 'utf8' })
+    const emailRes = spawnSync('git', ['config', 'user.email'], { encoding: 'utf8' })
+    const name = nameRes.stdout?.trim()
+    const email = emailRes.stdout?.trim()
+    if (name) return { name, email: email || undefined }
+  } catch {}
+  return undefined
+}
 
 export interface InitResult {
   created: string[]
@@ -44,11 +56,13 @@ export function init(root: string, opts: { force?: boolean } = {}): InitResult {
   const dirName = basename(rootAbs)
   const pluginName = sanitizePluginName(dirName)
 
-  // Write everyharness.yaml
-  const config = {
+  // Write everyharness.yaml — include author so Claude Code marketplace.json validates (#11)
+  const author = gitAuthor() ?? { name: 'TODO your name', email: 'TODO your email' }
+  const config: Record<string, unknown> = {
     name: pluginName,
     version: '0.1.0',
     description: 'TODO describe this plugin',
+    author,
     // v2 tagged bootstrap: the 'generate' string literal.
     bootstrap: 'generate',
   }
